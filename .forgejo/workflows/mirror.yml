@@ -1,0 +1,25 @@
+# Push release tags to the public GitHub mirror. The token lives in the repo
+# secret GH_MIRROR_TOKEN, a classic PAT with public_repo (or a fine-grained
+# token with contents: write on this repository); until it exists the job
+# skips instead of failing, so an unconfigured tag push stays green.
+on:
+  push:
+    tags: ["v*"]
+jobs:
+  mirror:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Push tag to GitHub
+        env:
+          GH_MIRROR_TOKEN: ${{ secrets.GH_MIRROR_TOKEN }}
+        run: |
+          set -eu
+          if [ -z "${GH_MIRROR_TOKEN:-}" ]; then
+            echo "GH_MIRROR_TOKEN secret not set; skipping mirror"
+            exit 0
+          fi
+          git remote add mirror "https://x-access-token:${GH_MIRROR_TOKEN}@github.com/rinseaid/ququ.git"
+          git push mirror "refs/tags/${GITHUB_REF_NAME}"

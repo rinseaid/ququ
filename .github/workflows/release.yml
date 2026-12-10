@@ -1,0 +1,49 @@
+# Mirror of .forgejo/workflows/release.yml for GitHub: on a tag, the suites,
+# then the image pushed to ghcr with the Actions token. The Forgejo copy builds
+# with buildah to the forge's own registry; keep the two in step.
+on:
+  push:
+    tags: ["v*"]
+  # Dispatch lets an existing tag be published without moving it: the runner
+  # scope on the Forgejo side means a queued image job there may never run,
+  # and this path publishes the same image to ghcr on demand.
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Tag whose image to publish, for tags made before this
+        # input existed. Empty means the pushed ref's own tag.
+        required: false
+        type: string
+jobs:
+  suites:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: GitLab suite
+        run: python3 test_ququ.py
+      - name: Forgejo suite
+        run: python3 test_ququ_forgejo.py
+      - name: Forgejo branch janitor suite
+        run: python3 test_branch_janitor_forgejo.py
+      - name: Acceptance adapters
+        run: python3 test_live_acceptance.py
+  image:
+    needs: suites
+    runs-on: ubuntu-latest
+    permissions:
+      packages: write
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.repository_owner }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - uses: docker/build-push-action@v6
+        with:
+          push: true
+          tags: ghcr.io/${{ github.repository }}:${{ inputs.tag || github.ref_name }}
+          labels: |
+            org.opencontainers.image.version=${{ inputs.tag || github.ref_name }}
+            org.opencontainers.image.source=${{ github.repositoryUrl }}

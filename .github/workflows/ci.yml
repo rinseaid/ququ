@@ -1,0 +1,31 @@
+# Mirror of .forgejo/workflows/ci.yml: GitHub Actions ignores the .forgejo
+# directory, so this file is the public repository's CI. Keep the two in step.
+on:
+  push:
+    branches: [main]
+  pull_request:
+jobs:
+  suites:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: GitLab suite
+        run: python3 test_ququ.py
+      - name: Forgejo suite
+        run: python3 test_ququ_forgejo.py
+      - name: Forgejo branch janitor suite
+        run: python3 test_branch_janitor_forgejo.py
+      - name: Acceptance adapters
+        run: python3 test_live_acceptance.py
+  compose-smoke:
+    # GitHub's ubuntu-latest runners have a docker daemon, which is the one
+    # place the compose sample actually runs.
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Compose config validates
+        run: docker compose config -q
+      - name: Image builds and runs
+        run: |
+          docker build -t ququ-smoke .
+          docker run --rm ququ-smoke --version
