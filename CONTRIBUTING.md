@@ -1,8 +1,8 @@
 # Contributing
 
-Code changes land through the repository's own merge train: open a pull
-request against `main`, assign the train bot, and it lands when its pipeline
-and the car's pass. Issues are welcome on their own.
+Code changes move through the repository's own merge train: open a pull
+request against `main`, assign the train bot; the train pushes once the car
+and every request ahead of it pass. Issues are welcome on their own.
 
 Before opening a pull request:
 

@@ -58,11 +58,11 @@ Five questions decide it, in order:
    (r+, rollup, try, delegate) and is old and exercised, but archived: read-only
    since April 2024, so adopting it means forking or living with stale code. It
    costs a web app and a database, and its state lives outside the forge.
-4. **Free or self-hosted forges, no database, and landing that branch
+4. **Free or self-hosted forges, no database, and a merge your branch
    protection can enforce?** That is QuQu's niche: one Python file, state in a
    ConfigMap or a file, and a push as the landing, which a pre-receive hook or
    autodetect manual merge can hold the line on. Every car is a real pipeline
-   on the exact commit that will land, so blame is per car and the landed
+   on the exact commit that will ship, so blame is per car and the shipped
    commit is the tested commit.
 5. **One request at a time is enough and you want merge-API semantics?**
    Marge-bot, and accept that nothing batches.
@@ -197,9 +197,9 @@ forge's own container registry; that job tolerates failure on runners without
 a daemon, and the image is always buildable by hand from the Dockerfile.
 By hand: `docker build -t <forge-host>/<owner>/ququ:<tag> .`, then `docker
 push` with a token that may write packages.
-Cutting a release is a tag, and the sanitization grep over the tree is part of
-it; the Choosing section and its reference grid name other projects on
-purpose, and are the only place such words belong.
+Cutting a release is a tag; the sanitization grep over the tree runs before
+it. The Choosing section and its reference grid name other projects on
+purpose.
 
 ## Testing
 
