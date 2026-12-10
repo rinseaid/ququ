@@ -1,0 +1,42 @@
+# On a tag: the suites first, then the image, pushed as the tag. The runner
+# needs a docker daemon or socket for the image job; instances without one can
+# drop the image job and cut the release by hand from the suites' verdict.
+on:
+  push:
+    tags: ["v*"]
+jobs:
+  suites:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: GitLab suite
+        run: python3 test_ququ.py
+      - name: Forgejo suite
+        run: python3 test_ququ_forgejo.py
+      - name: Forgejo branch janitor suite
+        run: python3 test_branch_janitor_forgejo.py
+      - name: Acceptance adapters
+        run: python3 test_live_acceptance.py
+  image:
+    needs: suites
+    runs-on: ubuntu-latest
+    permissions:
+      packages: write
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+      # Push to the forge's own container registry: GITHUB_TOKEN authenticates
+      # there and no third-party credential is needed. On a forge without a
+      # registry, drop this job and publish the image by hand.
+      - uses: docker/login-action@v3
+        with:
+          registry: ${{ github.server_url }}
+          username: ${{ github.repository_owner }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - uses: docker/build-push-action@v6
+        with:
+          push: true
+          tags: ${{ github.server_url }}/${{ github.repository }}:${{ github.ref_name }}
+          labels: |
+            org.opencontainers.image.version=${{ github.ref_name }}
+            org.opencontainers.image.source=${{ github.repositoryUrl }}

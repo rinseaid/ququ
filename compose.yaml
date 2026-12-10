@@ -1,0 +1,30 @@
+# Single-host sample: the train container, its token as a file, its state on a
+# named volume with the file store. Edit the environment, put the token in
+# forgejo-token.txt (gitignored by you, never by the image), then:
+#   docker compose up -d
+# GitLab instead of Forgejo: TRAIN_FORGE=gitlab, GITLAB_URL and
+# GITLAB_TOKEN_FILE instead of FORGEJO_URL and FORGEJO_TOKEN_FILE, and
+# TRAIN_PROJECT_PATH plus TRAIN_PROJECT_ID instead of TRAIN_REPO.
+services:
+  ququ:
+    build: .
+    environment:
+      TRAIN_ENABLED: "true"
+      TRAIN_FORGE: forgejo
+      FORGEJO_URL: http://forgejo:3000
+      FORGEJO_TOKEN_FILE: /run/secrets/forgejo-token
+      TRAIN_REPO: youruser/your-repo
+      TRAIN_USER: your-train-bot
+      TRAIN_COMMITTER_EMAIL: your-train-bot@noreply.example.org
+      TRAIN_STATE_BACKEND: file
+      TRAIN_STATE_FILE: /state/ququ-state.json
+    secrets:
+      - forgejo-token
+    volumes:
+      - ququ-state:/state
+    restart: unless-stopped
+volumes:
+  ququ-state:
+secrets:
+  forgejo-token:
+    file: ./forgejo-token.txt

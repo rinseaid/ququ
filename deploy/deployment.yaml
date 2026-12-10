@@ -1,0 +1,121 @@
+# One train per repository. Every behaviour is an environment variable; the
+# comments are the documentation. Copy, rename, point at your forge.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: ququ-your-repo
+  namespace: ququ
+spec:
+  replicas: 1
+  # Two controllers would race the same train. The state ConfigMap's
+  # compare-and-swap refuses the second writer anyway; Recreate avoids the race.
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: ququ-your-repo
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: ququ-your-repo
+    spec:
+      serviceAccountName: ququ
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65534
+        runAsGroup: 65534
+        fsGroup: 65534
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: controller
+          # Any image with python3 and git. ququ.py has no dependencies
+          # beyond the standard library.
+          image: your-registry/your-python-git-image:tag
+          command: ["python3", "/app/ququ.py"]
+          env:
+            # "true" to run; anything else and the controller exits at once,
+            # which is how a train is paused without deleting it.
+            - name: TRAIN_ENABLED
+              value: "true"
+            # gitlab or forgejo.
+            - name: TRAIN_FORGE
+              value: forgejo
+            # Forgejo: owner/repo. GitLab: TRAIN_PROJECT_PATH plus
+            # TRAIN_PROJECT_ID instead.
+            - name: TRAIN_REPO
+              value: youruser/your-repo
+            # Where the train pushes from and reads its queue from.
+            - name: TRAIN_TARGET_BRANCH
+              value: main
+            # The bot user the token belongs to. Preflight refuses any other.
+            - name: TRAIN_USER
+              value: your-train-bot
+            # The committer (and author) identity of the train's own commits:
+            # the retrigger empty commit and the rebases. Use the bot's
+            # no-reply address and make your renovate or bots ignore it.
+            - name: TRAIN_COMMITTER_EMAIL
+              value: your-train-bot@noreply.example.org
+            # Cars tested at once.
+            - name: TRAIN_DEPTH
+              value: "3"
+            # The ConfigMap holding durable state. One per train.
+            - name: TRAIN_STATE_NAMESPACE
+              value: ququ
+            - name: TRAIN_STATE_CONFIGMAP
+              value: ququ-your-repo-state
+            # The state backend: k8s (default, the CAS ConfigMap store) or file
+            # with TRAIN_STATE_FILE for single-host runs.
+            # - name: TRAIN_STATE_BACKEND
+            #   value: file
+            # The bot token as a file (GitLab: GITLAB_TOKEN_FILE).
+            - name: FORGEJO_TOKEN_FILE
+              value: /secrets/token
+            # Forgejo base URL as the controller sees it.
+            - name: FORGEJO_URL
+              value: http://forgejo.forgejo.svc.cluster.local:3000
+            # Forgejo only: the API does not report the repository's
+            # "autodetect manual merge" setting, so the controller halts unless
+            # this asserts it after you enabled it on the repository.
+            - name: TRAIN_FORGEJO_AUTODETECT_MANUAL_MERGE
+              value: "true"
+            # The clone and scratch space. Losing it is harmless.
+            - name: TRAIN_WORKDIR
+              value: /work/repo
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: [ALL]
+          resources:
+            requests:
+              cpu: 20m
+              memory: 128Mi
+            limits:
+              memory: 512Mi
+          volumeMounts:
+            - name: app
+              mountPath: /app
+              readOnly: true
+            - name: token
+              mountPath: /secrets
+              readOnly: true
+            - name: work
+              mountPath: /work
+            - name: tmp
+              mountPath: /tmp
+      volumes:
+        # ququ.py and the branch janitors, as a ConfigMap or an image layer.
+        - name: app
+          configMap:
+            name: ququ-controller
+        # The bot token, as a file. Never argv, never the clone's config.
+        - name: token
+          secret:
+            secretName: ququ-your-repo-token
+        - name: work
+          emptyDir:
+            sizeLimit: 2Gi
+        - name: tmp
+          emptyDir:
+            sizeLimit: 256Mi

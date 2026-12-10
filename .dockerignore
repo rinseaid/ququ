@@ -1,0 +1,14 @@
+# The image copies ququ.py only; keep the build context small.
+tests
+deploy
+compose.yaml
+docker-compose.yaml
+CHANGELOG.md
+SECURITY.md
+CONTRIBUTING.md
+README.md
+LICENSE
+.forgejo
+kustomization.yaml
+__pycache__
+*.pyc

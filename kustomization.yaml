@@ -1,0 +1,15 @@
+# The app overlay: the deploy/ manifests plus the code ConfigMap generated
+# from ququ.py, so manifest and controller cannot drift. Create the token
+# Secret (ququ-your-repo-token, key token), edit the names in
+# deploy/deployment.yaml and deploy/rbac.yaml, then:
+#   kubectl apply -k .
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+resources:
+  - deploy/deployment.yaml
+  - deploy/rbac.yaml
+configMapGenerator:
+  - name: ququ-controller
+    namespace: ququ
+    files:
+      - ququ.py

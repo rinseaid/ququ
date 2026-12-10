@@ -1,0 +1,29 @@
+# The controller reads and writes its one state ConfigMap, and nothing else.
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: ququ
+  namespace: ququ
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: ququ
+  namespace: ququ
+rules:
+  - apiGroups: [""]
+    resources: [configmaps]
+    verbs: [get, create, update]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: ququ
+  namespace: ququ
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: ququ
+subjects:
+  - kind: ServiceAccount
+    name: ququ
