@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.1.1
+
+Post-0.1.0 corrections: the decision-first Choosing section and reference
+grid; the image job pushing to the forge's own registry and tolerating
+docker-less runners; the manual image build command; bors corrected to
+GitHub-only and archived; a runnable Run-it example; a full configuration
+table; the module docstring brought up to date.
+
+Also: a compose smoke job runs the sample on public forks that have a docker
+daemon, and a buildah image job builds the release image on private repos.
+
 ## 0.1.0
 
 First release.

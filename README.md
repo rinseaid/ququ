@@ -55,8 +55,9 @@ Five questions decide it, in order:
    subset still lands, and lands one at a time. It is an external service: one
    more thing to run, back up and watch.
 3. **Do your reviewers live in comments?** bors ties approval to the thread
-   (r+, rollup, try, delegate) and is old and exercised. It costs a web app and
-   a database, and its state lives outside the forge.
+   (r+, rollup, try, delegate) and is old and exercised, but archived: read-only
+   since April 2024, so adopting it means forking or living with stale code. It
+   costs a web app and a database, and its state lives outside the forge.
 4. **Free or self-hosted forges, no database, and landing that branch
    protection can enforce?** That is QuQu's niche: one Python file, state in a
    ConfigMap or a file, and a push as the landing, which a pre-receive hook or
@@ -74,8 +75,9 @@ What each gives up is worth saying plainly, because no row wins everywhere:
 - QuQu is younger than the others and carries a smaller community. Per-car
   blame and push-enforced landing are advantages of mechanism, not of
   ecosystem: bors's approval culture, rollup, delegate and try have no
-  equivalent here, and stopping the first failing car can idle the queue behind
-  one bad request until someone responds, where shunt's bisect lands the good
+  equivalent here, and that culture now lives in an archived repository, so it
+  is frozen; stopping the first failing car can also idle the queue behind one
+  bad request until someone responds, where shunt's bisect lands the good
   subset by itself.
 - The native queues need a tier or a write path you may not control; shunt,
   bors and Marge-bot each add a service or a bot to run and back up. QuQu adds
@@ -91,7 +93,12 @@ What each gives up is worth saying plainly, because no row wins everywhere:
 | shunt | Forgejo, Gitea | Ready pull requests batched into one CI run, landed one at a time | On a failed batch run it bisects: the good pull requests land, the bad one bounces | Forgejo's scheduled auto-merge | External service |
 | GitLab merge trains | GitLab Premium and Ultimate | Merged-results pipelines that include the requests ahead, several trains at once | The train whose merged-results pipeline fails is dropped and re-queued later | The forge merges on a green train | Premium tier only; absent from Free |
 | GitHub merge queue | GitHub | Queued batches tested with merge commits | The queue item that fails its checks bounces; the rest continue | The forge's merge commit (or rebase) on a green queue item | Org-owned repositories; private ones need the enterprise tier |
-| Bors | Any forge with a bot | A patch queue; each patch tested rebased on a testing branch | The queued patch that fails; the rest wait behind it | The bot merges the patch on green | A bot plus a testing branch; serialized |
+| Bors | GitHub; archived, read-only since April 2024 | A patch queue; each patch tested rebased on a testing branch | The queued patch that fails; the rest wait behind it | The bot merges the patch on green | A bot plus a testing branch; serialized |
+
+Names above are projects of record: [shunt](https://github.com/rbtr/shunt),
+[bors-ng](https://github.com/bors-ng/bors-ng), archived April 2024; [GitLab
+merge trains](https://docs.gitlab.com/ci/pipelines/merge_trains/); [GitHub
+merge queue](https://docs.github.com/en/repositories/configuring-branches-and-merges-in-your-repository/configuring-pull-request-merges/managing-a-merge-queue).
 
 ## Requirements per platform
 
@@ -120,13 +127,45 @@ variable. See `deploy/deployment.yaml`, which is commented per variable, and
 "Requirements per platform" above.
 
     TRAIN_ENABLED=true TRAIN_FORGE=forgejo FORGEJO_URL=http://forgejo:3000 \
+    FORGEJO_TOKEN_FILE=/run/secrets/forgejo-token \
     TRAIN_REPO=youruser/your-repo TRAIN_USER=your-train-bot \
-    TRAIN_STATE_NAMESPACE=ququ TRAIN_STATE_CONFIGMAP=ququ-state \
+    TRAIN_STATE_BACKEND=file TRAIN_STATE_FILE=/var/lib/ququ/state.json \
     python3 ququ.py
 
-The state is one Kubernetes ConfigMap written with resourceVersion
-compare-and-swap, so two controllers cannot both write. Losing the clone is
-harmless: the controller re-clones and rebuilds what it had not pushed.
+The example uses the file store so it runs on a single host; the ConfigMap
+store is the Kubernetes default and `deploy/` shows it. Either store writes
+with compare-and-swap, so two controllers cannot both write. Losing the clone
+is harmless: the controller re-clones and rebuilds what it had not pushed.
+`ququ.py status` prints the state, `ququ.py once` runs a single tick, and
+`ququ.py --version` prints the version.
+
+## Configuration
+
+Every knob is an environment variable. Required per forge: `FORGEJO_URL` or
+`GITLAB_URL`, `FORGEJO_TOKEN_FILE` or `GITLAB_TOKEN_FILE`, and the repository
+(`TRAIN_REPO` for Forgejo, `TRAIN_PROJECT_PATH` plus `TRAIN_PROJECT_ID` for
+GitLab). The rest have defaults:
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `TRAIN_ENABLED` | unset | must be `true`; anything else idles without reading |
+| `TRAIN_FORGE` | `gitlab` | `gitlab` or `forgejo` |
+| `TRAIN_USER` | required | the bot account the token belongs to |
+| `TRAIN_TARGET_BRANCH` | `main` | the branch cars land on |
+| `TRAIN_DEPTH` | `3` | cars tested at once |
+| `TRAIN_REQUIRED_APPROVALS` | `0` | approvals a request needs before a car |
+| `TRAIN_FORGEJO_AUTODETECT_MANUAL_MERGE` | unset | Forgejo halts unless `true` |
+| `TRAIN_CI_TIMEOUT_SECONDS` | `3600` | a car's pipeline budget |
+| `TRAIN_POLL_SECONDS` | `15` | tick interval |
+| `TRAIN_HEARTBEAT_SECONDS` | `600` | idle log cadence |
+| `TRAIN_WORKDIR` | `/work/repo` | clone location |
+| `TRAIN_COMMITTER_EMAIL` | derived | identity of the train's own commits |
+| `TRAIN_GIT_URL` | derived | clone URL override |
+| `TRAIN_STATE_BACKEND` | `k8s` | `k8s` or `file` |
+| `TRAIN_STATE_NAMESPACE` | required with `k8s` | ConfigMap namespace |
+| `TRAIN_STATE_CONFIGMAP` | `ququ-state` | ConfigMap name |
+| `TRAIN_KUBE_API` | in-cluster | API server override |
+| `TRAIN_STATE_FILE` | required with `file` | state path |
 
 ## Running outside Kubernetes
 
@@ -154,10 +193,13 @@ drift. Create the token Secret, edit the names, then `kubectl apply -k .`.
 Versions are tags; `ququ.py --version` reports the running one and
 `CHANGELOG.md` records what shipped. A tag push runs the suites and, where the
 runner has a docker daemon, builds and pushes the image as the tag to your
-forge's own container registry (`.forgejo/workflows/release.yml`). Cutting a
-release is a tag, and the sanitization grep over the tree is part of it; the
-Choosing section and its reference grid name other projects on purpose, and
-are the only place such words belong.
+forge's own container registry; that job tolerates failure on runners without
+a daemon, and the image is always buildable by hand from the Dockerfile.
+By hand: `docker build -t <forge-host>/<owner>/ququ:<tag> .`, then `docker
+push` with a token that may write packages.
+Cutting a release is a tag, and the sanitization grep over the tree is part of
+it; the Choosing section and its reference grid name other projects on
+purpose, and are the only place such words belong.
 
 ## Testing
 

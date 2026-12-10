@@ -17,3 +17,19 @@ jobs:
         run: python3 test_branch_janitor_forgejo.py
       - name: Acceptance adapters
         run: python3 test_live_acceptance.py
+
+  compose-smoke:
+    # Runs only on public forks, where a docker daemon plausibly exists; the
+    # estate's private runners have none and a pending job there would be noise.
+    if: ${{ github.event.repository.visibility == 'public' }}
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Compose config validates
+        run: docker compose config -q
+      - name: Image builds and runs
+        run: |
+          docker compose build
+          image="$(docker compose images -q ququ)"
+          test -n "$image"
+          docker run --rm "$image" --version

@@ -13,5 +13,5 @@ secrets. Losing it is harmless: the controller re-clones and rebuilds what it
 had not pushed.
 
 Report a vulnerability privately: if your forge supports private issues, open
-one there; otherwise contact the maintainer at the address in the repository
-metadata. Do not open a public issue with a working exploit.
+one there; otherwise contact the maintainer at the owner profile on your forge.
+Do not open a public issue with a working exploit.

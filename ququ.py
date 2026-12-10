@@ -1,26 +1,28 @@
-"""Speculative merge train controller for GitLab Free (the unlicensed EE image Forge runs).
+"""Speculative merge train controller for GitLab and Forgejo.
 
 GitLab's own merge trains are Premium. This controller gives a fast-forward-only project the same
 shape: merge requests assigned to the train's bot account join the queue, and up to TRAIN_DEPTH of
 them are tested at once, each against the predicted target. Car k is the target branch plus the
 merge requests of cars 1..k rebased in order, pushed to its own branch with its own merge request so
-GitLab runs a merge request pipeline on exactly that commit. When cars 1..p have passed, the
-controller fast-forwards the target to car p's commit: the commit that lands is the commit that was
-tested. When car k fails while every car ahead of it passed, merge request k is stopped and assigned
-back to its author, and the cars behind it are rebuilt without it. A pipeline that failed is retried
-once first (its failed jobs only where the forge has a rerun API; on a forge without one, Forgejo,
-the train pushes one empty commit to re-trigger it), so a flaky test costs a rerun rather than a
-dropped request.
+the forge runs a pipeline on exactly that commit. When cars 1..p have passed, the controller
+fast-forwards the target to car p's commit: the commit that lands is the commit that was tested.
+When car k fails while every car ahead of it passed, merge request k is stopped and assigned back to
+its author, and the cars behind it are rebuilt without it. A pipeline that failed is retried once
+first (its failed jobs only where the forge has a rerun API; on a forge without one, Forgejo, the
+train pushes one empty commit to re-trigger it), so a flaky test costs a rerun rather than a dropped
+request.
 
-Landing pushes each merge request's rebased commits to its source branch, waits until GitLab shows
+Landing pushes each merge request's rebased commits to its source branch, waits until the forge shows
 that head on the merge request, then pushes the target branch. GitLab marks a merge request merged
-when a push to its target contains its head (MergeRequests::RefreshService#post_merge_manually_merged),
-so nothing calls the merge API.
+when a push to its target contains its head
+(MergeRequests::RefreshService#post_merge_manually_merged), and Forgejo does the same with autodetect
+manual merge, so nothing calls a merge API in either case.
 
-Durable state is one Kubernetes ConfigMap written with resourceVersion compare-and-swap. Every tick
-re-reads GitLab before acting, and every external write is preceded by a state write naming it, so a
-crash at any step resumes by reconciling the branches and merge requests as they actually are.
-README.md, "REST surface", cites the GitLab source for every call.
+Durable state is one Kubernetes ConfigMap or one JSON file on a volume, both written with
+compare-and-swap. Every tick re-reads the forge before acting, and every external write is preceded
+by a state write naming it, so a crash at any step resumes by reconciling the branches and merge
+requests as they actually are. The contract each call must match is enforced by the fake-server
+suites in test_ququ.py and test_ququ_forgejo.py.
 """
 import base64
 import fcntl
