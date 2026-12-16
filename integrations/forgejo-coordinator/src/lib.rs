@@ -3,12 +3,47 @@ use hmac::{Hmac, Mac};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::Sha256;
+use std::{fmt, num::ParseIntError, str::FromStr, time::Duration};
 
 type HmacSha256 = Hmac<Sha256>;
 const MAX_DELIVERIES: usize = 1024;
-const RETRY_DELAY_SECS: u64 = 60;
-const ACTIVE_CHECK_SECS: u64 = 60;
-const IDLE_CHECK_SECS: u64 = 600;
+const RETRY_DELAY: Duration = Duration::from_secs(60);
+const ACTIVE_CHECK: Duration = Duration::from_secs(60);
+const IDLE_CHECK: Duration = Duration::from_secs(600);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct Sequence(pub i64);
+
+impl Sequence {
+    fn next(self) -> Self {
+        Self(self.0.saturating_add(1))
+    }
+}
+
+impl fmt::Display for Sequence {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.0.fmt(f)
+    }
+}
+
+impl FromStr for Sequence {
+    type Err = ParseIntError;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        value.parse().map(Self)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct Timestamp(pub u64);
+
+impl Timestamp {
+    fn after(self, delay: Duration) -> Self {
+        Self(self.0.saturating_add(delay.as_secs()))
+    }
+}
 
 /// Authentication covers the exact raw body, before parsing any untrusted JSON.
 pub fn valid_event(secret: &[u8], headers: &HeaderMap, body: &[u8], repository: &str) -> bool {
@@ -101,24 +136,11 @@ pub enum Decision {
     Wait,
     Reserve,
     RetryFailed,
-    Start(i64),
-    Finish(i64),
+    Start(Sequence),
+    Finish(Sequence),
     RemoveCompletedJob,
 }
 
-/// A fixed Job name serializes all attempts; reserve is committed before job creation.
-pub fn decide(requested: i64, completed: i64, running: Option<i64>, job: Job) -> Decision {
-    match (running, job) {
-        (Some(n), Job::Missing) => Decision::Start(n),
-        (Some(n), Job::Succeeded) => Decision::Finish(n),
-        (Some(_), Job::Failed) => Decision::RetryFailed,
-        (Some(_), Job::Running | Job::Deleting) => Decision::Wait,
-        (None, Job::Missing) if requested > completed => Decision::Reserve,
-        (None, Job::Missing) => Decision::Wait,
-        (None, Job::Succeeded | Job::Failed) => Decision::RemoveCompletedJob,
-        (None, Job::Running | Job::Deleting) => Decision::Wait,
-    }
-}
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Job {
     Missing,
@@ -132,11 +154,11 @@ pub enum Job {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Work {
     pub version: u8,
-    pub requested: i64,
-    pub completed: i64,
-    pub running: Option<i64>,
-    pub next_check: u64,
-    pub next_retry: u64,
+    pub requested: Sequence,
+    pub completed: Sequence,
+    pub running: Option<Sequence>,
+    pub next_check: Timestamp,
+    pub next_retry: Timestamp,
     pub last_result: Option<String>,
     pub deliveries: Vec<String>,
 }
@@ -144,22 +166,35 @@ impl Default for Work {
     fn default() -> Self {
         Self {
             version: 1,
-            requested: 1,
-            completed: 0,
+            requested: Sequence(1),
+            completed: Sequence(0),
             running: None,
-            next_check: 0,
-            next_retry: 0,
+            next_check: Timestamp(0),
+            next_retry: Timestamp(0),
             last_result: None,
             deliveries: Vec::new(),
         }
     }
 }
 impl Work {
+    /// A fixed Job name serializes all attempts; reserve is committed before job creation.
+    pub fn decision(&self, job: Job) -> Decision {
+        match (self.running, job) {
+            (Some(n), Job::Missing) => Decision::Start(n),
+            (Some(n), Job::Succeeded) => Decision::Finish(n),
+            (Some(_), Job::Failed) => Decision::RetryFailed,
+            (Some(_), Job::Running | Job::Deleting) => Decision::Wait,
+            (None, Job::Missing) if self.requested > self.completed => Decision::Reserve,
+            (None, Job::Missing) => Decision::Wait,
+            (None, Job::Succeeded | Job::Failed) => Decision::RemoveCompletedJob,
+            (None, Job::Running | Job::Deleting) => Decision::Wait,
+        }
+    }
     pub fn validate(&self) -> Result<(), &'static str> {
         if self.version != 1
-            || self.completed < 0
+            || self.completed < Sequence(0)
             || self.completed > self.requested
-            || self.requested == i64::MAX
+            || self.requested == Sequence(i64::MAX)
             || self
                 .running
                 .is_some_and(|v| v <= self.completed || v > self.requested)
@@ -173,16 +208,16 @@ impl Work {
         if self.deliveries.iter().any(|id| id == delivery) {
             return false;
         }
-        self.requested = self.requested.saturating_add(1);
+        self.requested = self.requested.next();
         self.deliveries.push(delivery.to_owned());
         if self.deliveries.len() > MAX_DELIVERIES {
             self.deliveries.remove(0);
         }
         true
     }
-    pub fn schedule_if_due(&mut self, now: u64) -> bool {
+    pub fn schedule_if_due(&mut self, now: Timestamp) -> bool {
         if self.running.is_none() && self.requested == self.completed && now >= self.next_check {
-            self.requested = self.requested.saturating_add(1);
+            self.requested = self.requested.next();
             true
         } else {
             false
@@ -196,22 +231,22 @@ impl Work {
             false
         }
     }
-    pub fn defer_retry(&mut self, now: u64) {
-        self.next_retry = now.saturating_add(RETRY_DELAY_SECS);
+    pub fn defer_retry(&mut self, now: Timestamp) {
+        self.next_retry = now.after(RETRY_DELAY);
     }
-    pub fn finish(&mut self, sequence: i64, result: &str, now: u64) -> bool {
+    pub fn finish(&mut self, sequence: Sequence, result: &str, now: Timestamp) -> bool {
         if self.running != Some(sequence) {
             return false;
         }
         self.completed = sequence;
         self.running = None;
         self.last_result = Some(result.to_owned());
-        self.next_check = now.saturating_add(if result == "idle" {
-            IDLE_CHECK_SECS
+        self.next_check = now.after(if result == "idle" {
+            IDLE_CHECK
         } else {
-            ACTIVE_CHECK_SECS
+            ACTIVE_CHECK
         });
-        self.next_retry = 0;
+        self.next_retry = Timestamp(0);
         true
     }
 }
@@ -225,14 +260,17 @@ mod tests {
         assert!(w.reserve());
         assert!(w.deliver("event-a"));
         assert!(!w.deliver("event-a"));
-        assert!(w.finish(1, "idle", 100));
-        assert_eq!((w.requested, w.completed, w.running), (2, 1, None));
+        assert!(w.finish(Sequence(1), "idle", Timestamp(100)));
+        assert_eq!(
+            (w.requested, w.completed, w.running),
+            (Sequence(2), Sequence(1), None)
+        );
         assert!(w.reserve());
-        assert_eq!(w.running, Some(2));
-        assert!(!w.finish(1, "idle", 101));
-        assert!(w.finish(2, "testing", 101));
-        assert!(!w.schedule_if_due(160));
-        assert!(w.schedule_if_due(161));
+        assert_eq!(w.running, Some(Sequence(2)));
+        assert!(!w.finish(Sequence(1), "idle", Timestamp(101)));
+        assert!(w.finish(Sequence(2), "testing", Timestamp(101)));
+        assert!(!w.schedule_if_due(Timestamp(160)));
+        assert!(w.schedule_if_due(Timestamp(161)));
         assert!(w.validate().is_ok());
     }
     #[test]
@@ -240,28 +278,56 @@ mod tests {
         let mut work = Work::default();
         assert!(work.reserve());
         assert!(work.deliver("later-event"));
-        work.defer_retry(100);
-        assert_eq!(work.next_retry, 160);
+        work.defer_retry(Timestamp(100));
+        assert_eq!(work.next_retry, Timestamp(160));
         assert_eq!(
             (work.requested, work.completed, work.running),
-            (2, 0, Some(1))
+            (Sequence(2), Sequence(0), Some(Sequence(1)))
         );
     }
     #[test]
     fn decision_recovers_every_crash_boundary_without_overlapping_jobs() {
+        let decide = |requested, completed, running: Option<i64>, job| {
+            Work {
+                requested: Sequence(requested),
+                completed: Sequence(completed),
+                running: running.map(Sequence),
+                ..Work::default()
+            }
+            .decision(job)
+        };
         assert_eq!(decide(0, 0, None, Job::Missing), Decision::Wait);
         assert_eq!(decide(2, 0, None, Job::Missing), Decision::Reserve);
-        assert_eq!(decide(3, 0, Some(2), Job::Missing), Decision::Start(2));
+        assert_eq!(
+            decide(3, 0, Some(2), Job::Missing),
+            Decision::Start(Sequence(2))
+        );
         assert_eq!(decide(3, 0, Some(2), Job::Running), Decision::Wait);
         assert_eq!(decide(3, 0, Some(2), Job::Deleting), Decision::Wait);
         assert_eq!(decide(3, 0, Some(2), Job::Failed), Decision::RetryFailed);
-        assert_eq!(decide(3, 0, Some(2), Job::Succeeded), Decision::Finish(2));
+        assert_eq!(
+            decide(3, 0, Some(2), Job::Succeeded),
+            Decision::Finish(Sequence(2))
+        );
         assert_eq!(
             decide(3, 2, None, Job::Succeeded),
             Decision::RemoveCompletedJob
         );
         assert_eq!(decide(3, 2, None, Job::Missing), Decision::Reserve);
     }
+    #[test]
+    fn scheduler_reads_and_preserves_the_version_one_state_format() {
+        let stored = serde_json::json!({
+            "version": 1, "requested": 3, "completed": 1, "running": 2,
+            "next_check": 100, "next_retry": 160, "last_result": "idle",
+            "deliveries": ["later-event"]
+        });
+        let work: Work = serde_json::from_value(stored.clone()).unwrap();
+        assert!(work.validate().is_ok());
+        assert_eq!(work.decision(Job::Missing), Decision::Start(Sequence(2)));
+        assert_eq!(serde_json::to_value(&work).unwrap(), stored);
+    }
+
     #[test]
     fn ququ_errors_do_not_count_as_success() {
         assert_eq!(

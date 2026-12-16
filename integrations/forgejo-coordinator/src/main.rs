@@ -5,7 +5,7 @@ use axum::{
     routing::post,
     Router,
 };
-use ququ_coordinator::valid_event;
+use ququ_coordinator::{valid_event, Timestamp};
 use serde_json::Value;
 mod coordinator;
 mod kubernetes;
@@ -29,8 +29,10 @@ impl App {
         self.coordinator.step(now()?).await
     }
 }
-fn now() -> Result<u64, AnyError> {
-    Ok(SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs())
+fn now() -> Result<Timestamp, AnyError> {
+    Ok(Timestamp(
+        SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs(),
+    ))
 }
 async fn webhook(State(app): State<Arc<App>>, headers: HeaderMap, body: Bytes) -> StatusCode {
     if !valid_event(&app.secret, &headers, &body, &app.repository) {
@@ -116,7 +118,7 @@ async fn main() -> Result<(), AnyError> {
 mod tests {
     use super::*;
     use axum::{extract::Request, response::IntoResponse, routing::any};
-    use ququ_coordinator::Work;
+    use ququ_coordinator::{Sequence, Work};
     use serde_json::json;
     use std::sync::{
         atomic::{AtomicUsize, Ordering},
@@ -255,33 +257,33 @@ mod tests {
             secret: vec![1; 32],
         };
         app.step().await.unwrap();
-        assert_eq!(state.lock().unwrap().work.running, Some(2));
+        assert_eq!(state.lock().unwrap().work.running, Some(Sequence(2)));
         app.step().await.unwrap();
         assert!(state.lock().unwrap().job.is_some());
         app.coordinator.deliver("during-job").await.unwrap();
         app.step().await.unwrap();
-        assert_eq!(state.lock().unwrap().work.completed, 0);
+        assert_eq!(state.lock().unwrap().work.completed, Sequence(0));
         state.lock().unwrap().job.as_mut().unwrap()["status"] =
             json!({"conditions":[{"type":"Complete","status":"True"}]});
         app.step().await.unwrap();
-        assert_eq!(state.lock().unwrap().work.completed, 2);
-        assert_eq!(state.lock().unwrap().work.requested, 3);
+        assert_eq!(state.lock().unwrap().work.completed, Sequence(2));
+        assert_eq!(state.lock().unwrap().work.requested, Sequence(3));
         app.step().await.unwrap(); // Remove the completed job before reserving the next pass.
         assert!(state.lock().unwrap().job.is_none());
         app.step().await.unwrap();
-        assert_eq!(state.lock().unwrap().work.running, Some(3));
+        assert_eq!(state.lock().unwrap().work.running, Some(Sequence(3)));
         state.lock().unwrap().job = Some(
             json!({"metadata":{"uid":"stale","annotations":{"ququ-sequence":"2"}},"status":{"conditions":[{"type":"Complete","status":"True"}]}}),
         );
         app.step().await.unwrap();
         assert!(state.lock().unwrap().job.is_none());
-        assert_eq!(state.lock().unwrap().work.running, Some(3));
+        assert_eq!(state.lock().unwrap().work.running, Some(Sequence(3)));
         state.lock().unwrap().job = Some(
             json!({"metadata":{"uid":"failed","annotations":{"ququ-sequence":"3"}},"status":{"conditions":[{"type":"Failed","status":"True"}]}}),
         );
         app.step().await.unwrap();
         assert!(state.lock().unwrap().job.is_none());
-        assert_eq!(state.lock().unwrap().work.running, Some(3));
+        assert_eq!(state.lock().unwrap().work.running, Some(Sequence(3)));
         assert!(state.lock().unwrap().work.next_retry > now().unwrap());
         app.step().await.unwrap();
         assert!(state.lock().unwrap().job.is_none());
@@ -382,14 +384,14 @@ mod tests {
             webhook(State(app.clone()), headers.clone(), body.clone()).await,
             StatusCode::ACCEPTED
         );
-        assert_eq!(fixture.state.lock().unwrap().work.requested, 2);
+        assert_eq!(fixture.state.lock().unwrap().work.requested, Sequence(2));
         headers.insert("x-forgejo-delivery", "delivery-2".parse().unwrap());
         fixture.state.lock().unwrap().conflicts_left = 12;
         assert_eq!(
             webhook(State(app), headers, body).await,
             StatusCode::SERVICE_UNAVAILABLE
         );
-        assert_eq!(fixture.state.lock().unwrap().work.requested, 2);
+        assert_eq!(fixture.state.lock().unwrap().work.requested, Sequence(2));
         assert!(!fixture
             .state
             .lock()
@@ -421,10 +423,10 @@ mod tests {
             assert!(fake.job.is_none());
             assert_eq!(
                 (fake.work.requested, fake.work.completed, fake.work.running),
-                (2, 0, Some(1))
+                (Sequence(2), Sequence(0), Some(Sequence(1)))
             );
             assert!(fake.work.next_retry > now().unwrap());
-            fake.work.next_retry = 0; // simulate the retry delay elapsing
+            fake.work.next_retry = Timestamp(0); // simulate the retry delay elapsing
             fake.log = "{\"event\":\"tick\",\"result\":\"idle\"}".into();
         }
         drop(restarted);
@@ -436,7 +438,7 @@ mod tests {
         let fake = fixture.state.lock().unwrap();
         assert_eq!(
             (fake.work.requested, fake.work.completed, fake.work.running),
-            (2, 1, None)
+            (Sequence(2), Sequence(1), None)
         );
     }
 }

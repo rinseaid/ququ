@@ -1,6 +1,6 @@
-use crate::AnyError;
+use crate::{coordinator::Backend, AnyError};
 use axum::http::StatusCode;
-use ququ_coordinator::{Job, Work};
+use ququ_coordinator::{Job, Sequence, Work};
 use serde_json::{json, Value};
 
 pub(crate) struct Kubernetes {
@@ -58,10 +58,21 @@ impl Kubernetes {
         work.validate().map_err(|e| -> AnyError { e.into() })?;
         Ok((cm, work))
     }
+    fn job_path(&self) -> String {
+        format!(
+            "/apis/batch/v1/namespaces/{}/jobs/{}",
+            self.namespace, self.job_name
+        )
+    }
+}
+
+impl Backend for Kubernetes {
+    type JobHandle = Value;
+
     // Versioned replace gives event delivery and the coordinator the same atomic update boundary.
-    pub(crate) async fn update<F>(&self, mut edit: F) -> Result<Work, AnyError>
+    async fn update<F>(&self, mut edit: F) -> Result<Work, AnyError>
     where
-        F: FnMut(&mut Work) -> bool,
+        F: FnMut(&mut Work) -> bool + Send,
     {
         for _ in 0..12 {
             let (mut cm, mut work) = self.work().await?;
@@ -87,13 +98,7 @@ impl Kubernetes {
         }
         Err("too many work ConfigMap conflicts".into())
     }
-    fn job_path(&self) -> String {
-        format!(
-            "/apis/batch/v1/namespaces/{}/jobs/{}",
-            self.namespace, self.job_name
-        )
-    }
-    pub(crate) async fn job(&self) -> Result<(Job, Option<Value>), AnyError> {
+    async fn job(&self) -> Result<(Job, Option<Self::JobHandle>), AnyError> {
         let Some(value) = self.get(&self.job_path()).await? else {
             return Ok((Job::Missing, None));
         };
@@ -126,14 +131,14 @@ impl Kubernetes {
         };
         Ok((status, Some(value)))
     }
-    pub(crate) fn job_sequence(job: &Value) -> Result<i64, AnyError> {
+    fn job_sequence(job: &Self::JobHandle) -> Result<Sequence, AnyError> {
         Ok(job
             .pointer("/metadata/annotations/ququ-sequence")
             .and_then(Value::as_str)
             .ok_or("job sequence missing")?
             .parse()?)
     }
-    pub(crate) async fn delete_job(&self, job: &Value) -> Result<(), AnyError> {
+    async fn delete_job(&self, job: &Self::JobHandle) -> Result<(), AnyError> {
         let uid = job
             .pointer("/metadata/uid")
             .and_then(Value::as_str)
@@ -141,7 +146,7 @@ impl Kubernetes {
         self.request(reqwest::Method::DELETE, &self.job_path(), Some(json!({"apiVersion":"v1","kind":"DeleteOptions","propagationPolicy":"Foreground","preconditions":{"uid":uid}}))).await?.error_for_status()?;
         Ok(())
     }
-    pub(crate) async fn job_log(&self, job: &Value) -> Result<String, AnyError> {
+    async fn job_log(&self, job: &Self::JobHandle) -> Result<String, AnyError> {
         let uid = job
             .pointer("/metadata/uid")
             .and_then(Value::as_str)
@@ -179,7 +184,7 @@ impl Kubernetes {
             .text()
             .await?)
     }
-    pub(crate) async fn start_job(&self, sequence: i64) -> Result<(), AnyError> {
+    async fn start_job(&self, sequence: Sequence) -> Result<(), AnyError> {
         let mut template = self.job_template.clone();
         template["metadata"]["annotations"]["ququ-sequence"] = json!(sequence.to_string());
         let path = format!("/apis/batch/v1/namespaces/{}/jobs", self.namespace);
@@ -187,31 +192,5 @@ impl Kubernetes {
             .await?
             .error_for_status()?;
         Ok(())
-    }
-}
-
-impl crate::coordinator::Backend for Kubernetes {
-    type JobHandle = Value;
-
-    async fn update<F>(&self, edit: F) -> Result<Work, AnyError>
-    where
-        F: FnMut(&mut Work) -> bool + Send,
-    {
-        Kubernetes::update(self, edit).await
-    }
-    async fn job(&self) -> Result<(Job, Option<Self::JobHandle>), AnyError> {
-        Kubernetes::job(self).await
-    }
-    fn job_sequence(job: &Self::JobHandle) -> Result<i64, AnyError> {
-        Kubernetes::job_sequence(job)
-    }
-    async fn start_job(&self, sequence: i64) -> Result<(), AnyError> {
-        Kubernetes::start_job(self, sequence).await
-    }
-    async fn delete_job(&self, job: &Self::JobHandle) -> Result<(), AnyError> {
-        Kubernetes::delete_job(self, job).await
-    }
-    async fn job_log(&self, job: &Self::JobHandle) -> Result<String, AnyError> {
-        Kubernetes::job_log(self, job).await
     }
 }

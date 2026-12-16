@@ -1,5 +1,5 @@
 use crate::AnyError;
-use ququ_coordinator::{decide, successful_tick, Decision, Job, Work};
+use ququ_coordinator::{successful_tick, Decision, Job, Sequence, Timestamp, Work};
 use std::future::Future;
 
 /// Operations needed by the train scheduler; the backing store owns persistence and job details.
@@ -10,8 +10,8 @@ pub(crate) trait Backend: Send + Sync {
     where
         F: FnMut(&mut Work) -> bool + Send;
     fn job(&self) -> impl Future<Output = Result<(Job, Option<Self::JobHandle>), AnyError>> + Send;
-    fn job_sequence(job: &Self::JobHandle) -> Result<i64, AnyError>;
-    fn start_job(&self, sequence: i64) -> impl Future<Output = Result<(), AnyError>> + Send;
+    fn job_sequence(job: &Self::JobHandle) -> Result<Sequence, AnyError>;
+    fn start_job(&self, sequence: Sequence) -> impl Future<Output = Result<(), AnyError>> + Send;
     fn delete_job(
         &self,
         job: &Self::JobHandle,
@@ -30,7 +30,7 @@ impl<B: Backend> Coordinator<B> {
         self.backend.update(|work| work.deliver(id)).await?;
         Ok(())
     }
-    async fn retry_job(&self, job: &B::JobHandle, now: u64) -> Result<(), AnyError> {
+    async fn retry_job(&self, job: &B::JobHandle, now: Timestamp) -> Result<(), AnyError> {
         self.backend
             .update(|work| {
                 work.defer_retry(now);
@@ -39,23 +39,15 @@ impl<B: Backend> Coordinator<B> {
             .await?;
         self.backend.delete_job(job).await
     }
-    pub(crate) async fn step(&self, now: u64) -> Result<(), AnyError> {
+    pub(crate) async fn step(&self, now: Timestamp) -> Result<(), AnyError> {
         let work = self.backend.update(|w| w.schedule_if_due(now)).await?;
         let (job, object) = self.backend.job().await?;
-        if let (Some(seq), Some(object)) = (work.running, object.as_ref()) {
-            let job_seq = B::job_sequence(object)?;
-            if job_seq < seq {
-                // An older pass may have been created after a newer reservation.
-                if matches!(job, Job::Succeeded | Job::Failed) {
-                    self.backend.delete_job(object).await?;
-                }
+        if let (Some(sequence), Some(object)) = (work.running, object.as_ref()) {
+            if !self.matches_reservation(sequence, job, object).await? {
                 return Ok(());
             }
-            if job_seq > seq {
-                return Err("job sequence exceeds reserved work; refusing to proceed".into());
-            }
         }
-        match decide(work.requested, work.completed, work.running, job) {
+        match work.decision(job) {
             Decision::RetryFailed => {
                 eprintln!("QuQu job failed; retrying the reserved pass in 60 seconds");
                 self.retry_job(object.as_ref().ok_or("job missing")?, now)
@@ -68,16 +60,8 @@ impl<B: Backend> Coordinator<B> {
             Decision::Start(seq) if now >= work.next_retry => self.backend.start_job(seq).await?,
             Decision::Start(_) => (),
             Decision::Finish(seq) => {
-                let object = object.as_ref().ok_or("job missing")?;
-                let log = self.backend.job_log(object).await?;
-                let Some(result) = successful_tick(&log) else {
-                    eprintln!(
-                        "QuQu job did not report a successful final tick; retrying in 60 seconds"
-                    );
-                    self.retry_job(object, now).await?;
-                    return Ok(());
-                };
-                self.backend.update(|w| w.finish(seq, &result, now)).await?;
+                self.finish_job(seq, object.as_ref().ok_or("job missing")?, now)
+                    .await?;
             }
             Decision::RemoveCompletedJob => {
                 let object = object.as_ref().ok_or("job missing")?;
@@ -89,6 +73,44 @@ impl<B: Backend> Coordinator<B> {
         }
         Ok(())
     }
+
+    async fn matches_reservation(
+        &self,
+        reserved: Sequence,
+        job: Job,
+        object: &B::JobHandle,
+    ) -> Result<bool, AnyError> {
+        match B::job_sequence(object)?.cmp(&reserved) {
+            std::cmp::Ordering::Equal => Ok(true),
+            std::cmp::Ordering::Less => {
+                // An older pass may have been created after a newer reservation.
+                if matches!(job, Job::Succeeded | Job::Failed) {
+                    self.backend.delete_job(object).await?;
+                }
+                Ok(false)
+            }
+            std::cmp::Ordering::Greater => {
+                Err("job sequence exceeds reserved work; refusing to proceed".into())
+            }
+        }
+    }
+
+    async fn finish_job(
+        &self,
+        sequence: Sequence,
+        object: &B::JobHandle,
+        now: Timestamp,
+    ) -> Result<(), AnyError> {
+        let log = self.backend.job_log(object).await?;
+        let Some(result) = successful_tick(&log) else {
+            eprintln!("QuQu job did not report a successful final tick; retrying in 60 seconds");
+            return self.retry_job(object, now).await;
+        };
+        self.backend
+            .update(|work| work.finish(sequence, &result, now))
+            .await?;
+        Ok(())
+    }
 }
 
 #[cfg(test)]
@@ -98,7 +120,7 @@ mod tests {
 
     #[derive(Clone)]
     struct TestJob {
-        sequence: i64,
+        sequence: Sequence,
         state: Job,
         log: String,
     }
@@ -124,10 +146,10 @@ mod tests {
             let job = self.0.lock().unwrap().job.clone();
             Ok((job.as_ref().map_or(Job::Missing, |job| job.state), job))
         }
-        fn job_sequence(job: &Self::JobHandle) -> Result<i64, AnyError> {
+        fn job_sequence(job: &Self::JobHandle) -> Result<Sequence, AnyError> {
             Ok(job.sequence)
         }
-        async fn start_job(&self, sequence: i64) -> Result<(), AnyError> {
+        async fn start_job(&self, sequence: Sequence) -> Result<(), AnyError> {
             let mut state = self.0.lock().unwrap();
             assert!(state.job.is_none(), "scheduler started overlapping jobs");
             state.job = Some(TestJob {
@@ -153,10 +175,10 @@ mod tests {
         let coordinator = Coordinator {
             backend: backend.clone(),
         };
-        coordinator.step(100).await.unwrap(); // reserve pass one
-        coordinator.step(101).await.unwrap(); // start it
+        coordinator.step(Timestamp(100)).await.unwrap(); // reserve pass one
+        coordinator.step(Timestamp(101)).await.unwrap(); // start it
         coordinator.deliver("new-event").await.unwrap();
-        coordinator.step(102).await.unwrap();
+        coordinator.step(Timestamp(102)).await.unwrap();
         assert_eq!(backend.0.lock().unwrap().starts, 1);
         {
             let mut state = backend.0.lock().unwrap();
@@ -164,14 +186,14 @@ mod tests {
             job.state = Job::Succeeded;
             job.log = "{\"event\":\"error\"}".into();
         }
-        coordinator.step(103).await.unwrap(); // an unsuccessful tick must be retried
+        coordinator.step(Timestamp(103)).await.unwrap(); // an unsuccessful tick must be retried
         drop(coordinator);
         let recovered = Coordinator {
             backend: backend.clone(),
         };
-        recovered.step(162).await.unwrap();
+        recovered.step(Timestamp(162)).await.unwrap();
         assert_eq!(backend.0.lock().unwrap().starts, 1);
-        recovered.step(163).await.unwrap();
+        recovered.step(Timestamp(163)).await.unwrap();
         assert_eq!(backend.0.lock().unwrap().starts, 2);
         {
             let mut state = backend.0.lock().unwrap();
@@ -179,9 +201,9 @@ mod tests {
             job.state = Job::Succeeded;
             job.log = "{\"event\":\"tick\",\"result\":\"idle\"}".into();
         }
-        recovered.step(164).await.unwrap(); // acknowledge pass one only
-        recovered.step(165).await.unwrap(); // remove its completed job
-        recovered.step(166).await.unwrap(); // reserve the event received while running
+        recovered.step(Timestamp(164)).await.unwrap(); // acknowledge pass one only
+        recovered.step(Timestamp(165)).await.unwrap(); // remove its completed job
+        recovered.step(Timestamp(166)).await.unwrap(); // reserve the event received while running
         let state = backend.0.lock().unwrap();
         assert_eq!(
             (
@@ -189,7 +211,7 @@ mod tests {
                 state.work.completed,
                 state.work.running
             ),
-            (2, 1, Some(2))
+            (Sequence(2), Sequence(1), Some(Sequence(2)))
         );
         assert_eq!(state.starts, 2);
     }
