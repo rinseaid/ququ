@@ -156,6 +156,70 @@ async fn fetch_snapshot(repository: &Repository) -> Result<Vec<Item>, JsValue> {
     serde_json::from_str(&text).map_err(|_| JsValue::from_str("invalid response"))
 }
 
+fn render_row(
+    document: &Document,
+    body: &Element,
+    repository: &Repository,
+    current_pr: Option<u64>,
+    item: &Item,
+) -> Result<(), JsValue> {
+    let row = document.create_element("div")?;
+    let current = current_pr == Some(item.pull_request);
+    row.set_class_name(if current {
+        "uiququ-row current"
+    } else {
+        "uiququ-row"
+    });
+    let (label, indicator) = status_details(&item.status);
+    let dot = document.create_element("span")?;
+    dot.set_class_name(&format!("uiququ-dot {indicator}"));
+    dot.set_attribute("aria-hidden", "true")?;
+    row.append_child(&dot)?;
+    let link = node(document, "a", &format!("#{}", item.pull_request))?;
+    let url = repository.pull_path(item.pull_request);
+    link.set_attribute("href", &url)?;
+    row.append_child(&link)?;
+    let status = match item.position {
+        Some(n) => format!(" · Car {n} · {label}"),
+        None => format!(" · {label}"),
+    };
+    row.append_child(&document.create_text_node(&status))?;
+    if current {
+        let marker = node(document, "span", "This pull request")?;
+        marker.set_class_name("uiququ-current-label");
+        row.append_child(&marker)?;
+    }
+    body.append_child(&row)?;
+    let number = item.pull_request;
+    spawn_local(async move {
+        let _ = load_title(link, url, number).await;
+    });
+    Ok(())
+}
+
+fn render_items(
+    document: &Document,
+    body: &Element,
+    repository: &Repository,
+    pr: Option<u64>,
+    items: &[Item],
+) -> Result<(), JsValue> {
+    if items.is_empty() {
+        body.append_child(&node(document, "p", "The merge train is empty.")?.into())?;
+    }
+    if let Some(current) = pr {
+        if !items.is_empty() && !items.iter().any(|item| item.pull_request == current) {
+            body.append_child(
+                &node(document, "p", "This pull request is not in the train.")?.into(),
+            )?;
+        }
+    }
+    for item in items {
+        render_row(document, body, repository, pr, item)?;
+    }
+    Ok(())
+}
+
 fn render_snapshot(
     document: &Document,
     body: &Element,
@@ -175,51 +239,7 @@ fn render_snapshot(
                 .into(),
             )?;
         }
-        Snapshot::Available(items) => {
-            if items.is_empty() {
-                body.append_child(&node(document, "p", "The merge train is empty.")?.into())?;
-            }
-            if let Some(current) = pr {
-                if !items.is_empty() && !items.iter().any(|item| item.pull_request == current) {
-                    body.append_child(
-                        &node(document, "p", "This pull request is not in the train.")?.into(),
-                    )?;
-                }
-            }
-            for item in items {
-                let row = document.create_element("div")?;
-                let current = pr == Some(item.pull_request);
-                row.set_class_name(if current {
-                    "uiququ-row current"
-                } else {
-                    "uiququ-row"
-                });
-                let (label, indicator) = status_details(&item.status);
-                let dot = document.create_element("span")?;
-                dot.set_class_name(&format!("uiququ-dot {indicator}"));
-                dot.set_attribute("aria-hidden", "true")?;
-                row.append_child(&dot)?;
-                let link = node(document, "a", &format!("#{}", item.pull_request))?;
-                let url = repository.pull_path(item.pull_request);
-                link.set_attribute("href", &url)?;
-                row.append_child(&link)?;
-                let status = match item.position {
-                    Some(n) => format!(" · Car {n} · {label}"),
-                    None => format!(" · {label}"),
-                };
-                row.append_child(&document.create_text_node(&status))?;
-                if current {
-                    let marker = node(document, "span", "This pull request")?;
-                    marker.set_class_name("uiququ-current-label");
-                    row.append_child(&marker)?;
-                }
-                body.append_child(&row)?;
-                let number = item.pull_request;
-                spawn_local(async move {
-                    let _ = load_title(link, url, number).await;
-                });
-            }
-        }
+        Snapshot::Available(items) => render_items(document, body, repository, pr, items)?,
     }
     Ok(())
 }
