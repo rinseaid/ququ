@@ -125,11 +125,18 @@ name = "uiququ-browser"
 version = "0.1.0"
 dependencies = [
  "js-sys",
- "serde",
  "serde_json",
+ "uiququ-model",
  "wasm-bindgen",
  "wasm-bindgen-futures",
  "web-sys",
+]
+
+[[package]]
+name = "uiququ-model"
+version = "0.1.0"
+dependencies = [
+ "serde",
 ]
 
 [[package]]

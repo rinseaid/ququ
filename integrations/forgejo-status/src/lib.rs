@@ -1,6 +1,7 @@
 //! Read-only projection of QuQu's version 1 persisted state.
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 use std::collections::HashSet;
+pub use uiququ_model::{QueueItem, TrainStatus};
 
 #[derive(Deserialize)]
 struct State {
@@ -17,16 +18,7 @@ struct Entry {
 #[derive(Deserialize)]
 struct Car {
     iid: u64,
-    status: String,
-}
-
-#[derive(Debug, PartialEq, Eq, Serialize)]
-pub struct QueueItem {
-    pub pull_request: u64,
-    /// Position of a built train car. Waiting requests can be skipped, so their
-    /// eventual position cannot be inferred from the queue order.
-    pub position: Option<usize>,
-    pub status: String,
+    status: TrainStatus,
 }
 
 /// Reject unknown or inconsistent state rather than inventing queue positions.
@@ -46,7 +38,7 @@ pub fn project_state(raw: &str) -> Result<Vec<QueueItem>, String> {
     if state
         .cars
         .iter()
-        .any(|c| c.iid == 0 || c.status.is_empty() || !ids.insert(c.iid))
+        .any(|c| c.iid == 0 || c.status == TrainStatus::Queued || !ids.insert(c.iid))
     {
         return Err("invalid train cars".into());
     }
@@ -60,12 +52,12 @@ pub fn project_state(raw: &str) -> Result<Vec<QueueItem>, String> {
         .map(|(index, car)| QueueItem {
             pull_request: car.iid,
             position: Some(index + 1),
-            status: car.status.clone(),
+            status: car.status,
         })
         .chain(state.queue.iter().map(|entry| QueueItem {
             pull_request: entry.iid,
             position: None,
-            status: "queued".into(),
+            status: TrainStatus::Queued,
         }))
         .collect())
 }
@@ -82,20 +74,40 @@ mod tests {
                 QueueItem {
                     pull_request: 9,
                     position: Some(1),
-                    status: "failed".into()
+                    status: TrainStatus::Failed
                 },
                 QueueItem {
                     pull_request: 4,
                     position: None,
-                    status: "queued".into()
+                    status: TrainStatus::Queued
                 }
             ]
         );
     }
     #[test]
+    fn train_status_names_preserve_the_browser_contract() {
+        for (status, name) in [
+            (TrainStatus::Building, "building"),
+            (TrainStatus::Testing, "testing"),
+            (TrainStatus::Passed, "passed"),
+            (TrainStatus::Failed, "failed"),
+            (TrainStatus::Queued, "queued"),
+        ] {
+            let value = serde_json::to_value(status).unwrap();
+            assert_eq!(value, name);
+            assert_eq!(
+                serde_json::from_value::<TrainStatus>(value).unwrap(),
+                status
+            );
+        }
+    }
+
+    #[test]
     fn rejects_invalid_state() {
         for state in [
             "{}",
+            r#"{"version":1,"queue":[],"cars":[{"iid":1,"status":"unknown"}]}"#,
+            r#"{"version":1,"queue":[],"cars":[{"iid":1,"status":"queued"}]}"#,
             r#"{"version":2,"queue":[],"cars":[]}"#,
             r#"{"version":1,"queue":[{"iid":1}],"cars":[{"iid":1,"status":"running"}]}"#,
             r#"{"version":1,"queue":[{"iid":1},{"iid":1}],"cars":[]}"#,

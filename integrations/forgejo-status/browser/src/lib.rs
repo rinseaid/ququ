@@ -1,22 +1,15 @@
-use serde::Deserialize;
 use std::{
     cell::{Cell, RefCell},
     rc::Rc,
 };
+use uiququ_model::{QueueItem, TrainStatus};
 use wasm_bindgen::{prelude::*, JsCast};
 use wasm_bindgen_futures::{spawn_local, JsFuture};
 use web_sys::{Document, DomParser, Element, MessageEvent, Response, SupportedType, WebSocket};
 
-#[derive(Clone, Deserialize, PartialEq)]
-struct Item {
-    pull_request: u64,
-    position: Option<usize>,
-    status: String,
-}
-
 #[derive(Clone, PartialEq)]
 enum Snapshot {
-    Available(Vec<Item>),
+    Available(Vec<QueueItem>),
     Unavailable,
 }
 
@@ -52,17 +45,35 @@ struct PanelContext {
     refresh: Rc<RefreshState>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RefreshReason {
+    Automatic,
+    Manual,
+}
+
+impl RefreshReason {
+    fn coalesce(self, pending: Option<Self>) -> Self {
+        pending
+            .filter(|reason| *reason == Self::Manual)
+            .unwrap_or(self)
+    }
+}
+
 #[derive(Clone, Copy, Default)]
 enum RefreshQueue {
     #[default]
     Idle,
     Running {
-        pending: Option<bool>,
+        pending: Option<RefreshReason>,
     },
 }
 
 impl RefreshState {
-    fn request(&self, force: bool) -> bool {
+    fn needs_poll(&self, connected: bool) -> bool {
+        !connected || matches!(*self.last.borrow(), Some(Snapshot::Unavailable))
+    }
+
+    fn request(&self, reason: RefreshReason) -> bool {
         match self.queue.get() {
             RefreshQueue::Idle => {
                 self.queue.set(RefreshQueue::Running { pending: None });
@@ -70,20 +81,20 @@ impl RefreshState {
             }
             RefreshQueue::Running { pending } => {
                 self.queue.set(RefreshQueue::Running {
-                    pending: Some(force || pending.unwrap_or(false)),
+                    pending: Some(reason.coalesce(pending)),
                 });
                 false
             }
         }
     }
 
-    fn complete(&self) -> Option<bool> {
+    fn complete(&self) -> Option<RefreshReason> {
         match self.queue.replace(RefreshQueue::Idle) {
             RefreshQueue::Running {
-                pending: Some(force),
+                pending: Some(reason),
             } => {
                 self.queue.set(RefreshQueue::Running { pending: None });
-                Some(force)
+                Some(reason)
             }
             _ => None,
         }
@@ -117,7 +128,7 @@ fn connect_live(live: &RefCell<Option<LiveSocket>>, context: PanelContext) -> Re
     let socket = WebSocket::new(&url)?;
     let handler = Closure::<dyn FnMut(MessageEvent)>::new(move |event: MessageEvent| {
         if event.data().as_string().as_deref() == Some("changed") {
-            request_refresh(context.clone(), false);
+            request_refresh(context.clone(), RefreshReason::Automatic);
         }
     });
     socket.set_onmessage(Some(handler.as_ref().unchecked_ref()));
@@ -134,14 +145,13 @@ fn node(document: &Document, tag: &str, text: &str) -> Result<Element, JsValue> 
     Ok(element)
 }
 
-fn status_details(status: &str) -> (&'static str, &'static str) {
+fn status_details(status: TrainStatus) -> (&'static str, &'static str) {
     match status {
-        "building" => ("Preparing", "active"),
-        "testing" => ("Testing", "active"),
-        "passed" => ("Passed", "passed"),
-        "failed" => ("Failed", "failed"),
-        "queued" => ("Waiting", "waiting"),
-        _ => ("Processing", "waiting"),
+        TrainStatus::Building => ("Preparing", "active"),
+        TrainStatus::Testing => ("Testing", "active"),
+        TrainStatus::Passed => ("Passed", "passed"),
+        TrainStatus::Failed => ("Failed", "failed"),
+        TrainStatus::Queued => ("Waiting", "waiting"),
     }
 }
 
@@ -168,7 +178,7 @@ async fn load_title(link: Element, url: String, number: u64) -> Result<(), JsVal
     Ok(())
 }
 
-async fn fetch_snapshot(repository: &Repository) -> Result<Vec<Item>, JsValue> {
+async fn fetch_snapshot(repository: &Repository) -> Result<Vec<QueueItem>, JsValue> {
     let window = web_sys::window().ok_or("window unavailable")?;
     let url = repository.status_path();
     let response: Response = JsFuture::from(window.fetch_with_str(&url))
@@ -192,7 +202,7 @@ struct Renderer<'a> {
 }
 
 impl Renderer<'_> {
-    fn row(&self, item: &Item) -> Result<(), JsValue> {
+    fn row(&self, item: &QueueItem) -> Result<(), JsValue> {
         let row = self.document.create_element("div")?;
         let current = self.pull_request == Some(item.pull_request);
         row.set_class_name(if current {
@@ -200,7 +210,7 @@ impl Renderer<'_> {
         } else {
             "uiququ-row"
         });
-        let (label, indicator) = status_details(&item.status);
+        let (label, indicator) = status_details(item.status);
         let dot = self.document.create_element("span")?;
         dot.set_class_name(&format!("uiququ-dot {indicator}"));
         dot.set_attribute("aria-hidden", "true")?;
@@ -227,7 +237,7 @@ impl Renderer<'_> {
         Ok(())
     }
 
-    fn items(&self, items: &[Item]) -> Result<(), JsValue> {
+    fn items(&self, items: &[QueueItem]) -> Result<(), JsValue> {
         if items.is_empty() {
             self.body
                 .append_child(&node(&self.document, "p", "The merge train is empty.")?.into())?;
@@ -269,7 +279,7 @@ impl Renderer<'_> {
     }
 }
 
-async fn refresh(context: &PanelContext, force: bool) -> Result<(), JsValue> {
+async fn refresh(context: &PanelContext, reason: RefreshReason) -> Result<(), JsValue> {
     let document = web_sys::window()
         .ok_or("window unavailable")?
         .document()
@@ -285,7 +295,9 @@ async fn refresh(context: &PanelContext, force: bool) -> Result<(), JsValue> {
         Ok(items) => Snapshot::Available(items),
         Err(_) => Snapshot::Unavailable,
     };
-    if !force && context.refresh.last.borrow().as_ref() == Some(&snapshot) {
+    if reason == RefreshReason::Automatic
+        && context.refresh.last.borrow().as_ref() == Some(&snapshot)
+    {
         return Ok(());
     }
     Renderer {
@@ -299,16 +311,16 @@ async fn refresh(context: &PanelContext, force: bool) -> Result<(), JsValue> {
     Ok(())
 }
 
-fn request_refresh(context: PanelContext, force: bool) {
-    if context.refresh.request(force) {
+fn request_refresh(context: PanelContext, reason: RefreshReason) {
+    if context.refresh.request(reason) {
         spawn_local(async move {
-            let mut force = force;
+            let mut reason = reason;
             loop {
-                let _ = refresh(&context, force).await;
+                let _ = refresh(&context, reason).await;
                 let Some(next) = context.refresh.complete() else {
                     break;
                 };
-                force = next;
+                reason = next;
             }
         });
     }
@@ -316,27 +328,44 @@ fn request_refresh(context: PanelContext, force: bool) {
 
 #[cfg(test)]
 mod tests {
-    use super::{status_details, RefreshState, Repository};
+    use super::{
+        status_details,
+        RefreshReason::{Automatic, Manual},
+        RefreshState, Repository, TrainStatus,
+    };
     #[test]
     fn processing_states_are_animated_and_other_states_are_distinct() {
-        assert_eq!(status_details("building"), ("Preparing", "active"));
-        assert_eq!(status_details("testing"), ("Testing", "active"));
-        assert_eq!(status_details("queued"), ("Waiting", "waiting"));
-        assert_eq!(status_details("failed"), ("Failed", "failed"));
+        assert_eq!(
+            status_details(TrainStatus::Building),
+            ("Preparing", "active")
+        );
+        assert_eq!(status_details(TrainStatus::Testing), ("Testing", "active"));
+        assert_eq!(status_details(TrainStatus::Queued), ("Waiting", "waiting"));
+        assert_eq!(status_details(TrainStatus::Failed), ("Failed", "failed"));
     }
 
     #[test]
     fn refreshes_arriving_during_a_fetch_coalesce_without_losing_manual_refresh() {
         let state = RefreshState::default();
-        assert!(state.request(false));
-        assert!(!state.request(false));
-        assert!(!state.request(true));
-        assert!(!state.request(false));
-        assert_eq!(state.complete(), Some(true));
-        assert!(!state.request(false));
-        assert_eq!(state.complete(), Some(false));
+        assert!(state.request(Automatic));
+        assert!(!state.request(Automatic));
+        assert!(!state.request(Manual));
+        assert!(!state.request(Automatic));
+        assert_eq!(state.complete(), Some(Manual));
+        assert!(!state.request(Automatic));
+        assert_eq!(state.complete(), Some(Automatic));
         assert_eq!(state.complete(), None);
-        assert!(state.request(false));
+        assert!(state.request(Automatic));
+    }
+
+    #[test]
+    fn open_socket_does_not_suppress_recovery_after_a_failed_fetch() {
+        let state = RefreshState::default();
+        state.last.replace(Some(super::Snapshot::Unavailable));
+        assert!(state.needs_poll(true));
+        state.last.replace(Some(super::Snapshot::Available(vec![])));
+        assert!(!state.needs_poll(true));
+        assert!(state.needs_poll(false));
     }
 
     #[test]
@@ -413,7 +442,7 @@ fn place_panel(document: &Document, panel: &Element, pull_request: bool) -> Resu
 
 fn bind_refresh_button(button: Element, context: PanelContext) -> Result<(), JsValue> {
     let handler = Closure::<dyn FnMut()>::new(move || {
-        request_refresh(context.clone(), true);
+        request_refresh(context.clone(), RefreshReason::Manual);
     });
     button.add_event_listener_with_callback("click", handler.as_ref().unchecked_ref())?;
     handler.forget();
@@ -437,7 +466,7 @@ impl LiveUpdates {
 
     fn reconnect_and_refresh(&self) {
         let _ = connect_live(&self.connection, self.context.clone());
-        request_refresh(self.context.clone(), false);
+        request_refresh(self.context.clone(), RefreshReason::Automatic);
     }
 
     fn install_polling(self: &Rc<Self>) -> Result<(), JsValue> {
@@ -448,7 +477,7 @@ impl LiveUpdates {
                 .borrow()
                 .as_ref()
                 .is_some_and(|s| s.socket.ready_state() == WebSocket::OPEN);
-            if !updates.document.hidden() && !connected {
+            if !updates.document.hidden() && updates.context.refresh.needs_poll(connected) {
                 updates.reconnect_and_refresh();
             }
         });

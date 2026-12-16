@@ -1245,6 +1245,14 @@ dependencies = [
  "serde_json",
  "tokio",
  "tokio-tungstenite",
+ "uiququ-model",
+]
+
+[[package]]
+name = "uiququ-model"
+version = "0.1.0"
+dependencies = [
+ "serde",
 ]
 
 [[package]]

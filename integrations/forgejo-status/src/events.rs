@@ -22,16 +22,24 @@ pub(crate) struct WatchConfig {
     pub token_file: String,
 }
 
-impl WatchConfig {
-    pub(crate) async fn read_state(&self) -> Result<Vec<uiququ::QueueItem>, String> {
-        let state = self.configmap(&self.read_token().await?).await?;
-        let raw = state
-            .pointer("/data/state.json")
-            .and_then(serde_json::Value::as_str)
-            .ok_or("state unavailable")?;
-        uiququ::project_state(raw)
+impl crate::StateSource for WatchConfig {
+    fn watch(&self) -> Option<&Self> {
+        Some(self)
     }
 
+    fn read(&self) -> crate::ReadFuture<'_> {
+        Box::pin(async move {
+            let state = self.configmap(&self.read_token().await?).await?;
+            let raw = state
+                .pointer("/data/state.json")
+                .and_then(serde_json::Value::as_str)
+                .ok_or("state unavailable")?;
+            uiququ::project_state(raw)
+        })
+    }
+}
+
+impl WatchConfig {
     async fn read_token(&self) -> Result<String, String> {
         tokio::fs::read_to_string(&self.token_file)
             .await
@@ -89,7 +97,7 @@ pub(crate) async fn upgrade(
     headers: HeaderMap,
     ws: WebSocketUpgrade,
 ) -> Response {
-    let Some(watch) = app.watch.clone() else {
+    let Some(watch) = app.source.watch().cloned() else {
         return StatusCode::NOT_FOUND.into_response();
     };
     if headers.get(header::ORIGIN).and_then(|h| h.to_str().ok()) != Some(watch.origin.as_str()) {
@@ -248,7 +256,7 @@ async fn stream(socket: WebSocket, app: Arc<App>, watch: WatchConfig, cookie: St
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{AuthFuture, Authorizer, StateSource};
+    use crate::{AuthFuture, Authorizer};
     use axum::{body::Body, routing::get, Router};
     use futures_util::StreamExt;
     use std::{
@@ -261,12 +269,6 @@ mod tests {
     impl Authorizer for Auth {
         fn can_read<'a>(&'a self, _: &'a str, cookie: &'a str) -> AuthFuture<'a> {
             Box::pin(async move { cookie == "session=valid" && self.0.load(Ordering::SeqCst) })
-        }
-    }
-    struct Source;
-    impl StateSource for Source {
-        fn read(&self) -> Result<Vec<uiququ::QueueItem>, String> {
-            Ok(vec![])
         }
     }
     #[tokio::test]
@@ -289,9 +291,8 @@ mod tests {
         let allowed = Arc::new(AtomicBool::new(true));
         let app = Arc::new(App {
             auth: Box::new(Auth(allowed.clone())),
-            source: Box::new(Source),
             repository: "example/project".into(),
-            watch: Some(WatchConfig {
+            source: Box::new(WatchConfig {
                 client: reqwest::Client::new(),
                 origin: "https://git.example".into(),
                 namespace: "test".into(),
@@ -300,14 +301,15 @@ mod tests {
                 token_file: token_file.to_string_lossy().into_owned(),
             }),
         });
-        assert!(app
-            .watch
-            .as_ref()
-            .unwrap()
-            .read_state()
-            .await
-            .unwrap()
-            .is_empty());
+        let (code, _, body) = crate::status(
+            State(app.clone()),
+            Path(("example".into(), "project".into())),
+            HeaderMap::from_iter([(header::COOKIE, "session=valid".parse().unwrap())]),
+        )
+        .await;
+        assert_eq!(code, StatusCode::OK);
+        assert_eq!(body, "[]");
+        assert!(app.source.watch().is_some());
         let router = Router::new()
             .route("/uiququ/api/{owner}/{repo}/events", get(upgrade))
             .with_state(app);

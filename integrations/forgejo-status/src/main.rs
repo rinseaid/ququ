@@ -4,16 +4,21 @@ use axum::{
     routing::get,
     Router,
 };
-use std::{env, future::Future, pin::Pin, sync::Arc, time::Duration};
+use futures_util::future::BoxFuture;
+use std::{env, sync::Arc, time::Duration};
 use uiququ::QueueItem;
 mod events;
 
-type AuthFuture<'a> = Pin<Box<dyn Future<Output = bool> + Send + 'a>>;
+type AuthFuture<'a> = BoxFuture<'a, bool>;
 trait Authorizer: Send + Sync {
     fn can_read<'a>(&'a self, repository: &'a str, cookie: &'a str) -> AuthFuture<'a>;
 }
+type ReadFuture<'a> = BoxFuture<'a, Result<Vec<QueueItem>, String>>;
 trait StateSource: Send + Sync {
-    fn read(&self) -> Result<Vec<QueueItem>, String>;
+    fn read(&self) -> ReadFuture<'_>;
+    fn watch(&self) -> Option<&events::WatchConfig> {
+        None
+    }
 }
 struct ForgejoAuthorizer {
     client: reqwest::Client,
@@ -41,16 +46,19 @@ struct FileSource {
     path: String,
 }
 impl StateSource for FileSource {
-    fn read(&self) -> Result<Vec<QueueItem>, String> {
-        let raw = std::fs::read_to_string(&self.path).map_err(|_| "state unavailable")?;
-        uiququ::project_state(&raw)
+    fn read(&self) -> ReadFuture<'_> {
+        Box::pin(async move {
+            let raw = tokio::fs::read_to_string(&self.path)
+                .await
+                .map_err(|_| "state unavailable")?;
+            uiququ::project_state(&raw)
+        })
     }
 }
 struct App {
     auth: Box<dyn Authorizer>,
     source: Box<dyn StateSource>,
     repository: String,
-    watch: Option<events::WatchConfig>,
 }
 
 impl App {
@@ -94,11 +102,7 @@ async fn status(
     {
         return denied();
     }
-    let data = match if let Some(watch) = &app.watch {
-        watch.read_state().await
-    } else {
-        app.source.read()
-    } {
+    let data = match app.source.read().await {
         Ok(v) => v,
         Err(_) => {
             return (
@@ -115,44 +119,54 @@ async fn status(
     (StatusCode::OK, [(header::CACHE_CONTROL, "no-store")], body)
 }
 
+fn state_source() -> Result<Box<dyn StateSource>, Box<dyn std::error::Error>> {
+    match (
+        env::var("UIQUQU_PUBLIC_ORIGIN"),
+        env::var("UIQUQU_STATE_NAMESPACE"),
+        env::var("UIQUQU_STATE_CONFIGMAP"),
+    ) {
+        (Ok(origin), Ok(namespace), Ok(configmap)) => {
+            let ca = std::fs::read("/var/run/secrets/kubernetes.io/serviceaccount/ca.crt")?;
+            let client = reqwest::Client::builder()
+                .add_root_certificate(reqwest::Certificate::from_pem(&ca)?)
+                .connect_timeout(Duration::from_secs(5))
+                .timeout(Duration::from_secs(75))
+                .build()?;
+            Ok(Box::new(events::WatchConfig {
+                client,
+                origin,
+                namespace,
+                configmap,
+                api_base: "https://kubernetes.default.svc".into(),
+                token_file: "/var/run/secrets/kubernetes.io/serviceaccount/token".into(),
+            }))
+        }
+        (
+            Err(env::VarError::NotPresent),
+            Err(env::VarError::NotPresent),
+            Err(env::VarError::NotPresent),
+        ) => Ok(Box::new(FileSource {
+            path: env::var("UIQUQU_STATE_FILE")?,
+        })),
+        _ => {
+            Err("watch mode requires public origin, state namespace and ConfigMap together".into())
+        }
+    }
+}
+
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let client = reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
         .timeout(Duration::from_secs(10))
         .build()?;
-    let watch = if let (Ok(origin), Ok(namespace), Ok(configmap)) = (
-        env::var("UIQUQU_PUBLIC_ORIGIN"),
-        env::var("UIQUQU_STATE_NAMESPACE"),
-        env::var("UIQUQU_STATE_CONFIGMAP"),
-    ) {
-        let ca = std::fs::read("/var/run/secrets/kubernetes.io/serviceaccount/ca.crt")?;
-        let client = reqwest::Client::builder()
-            .add_root_certificate(reqwest::Certificate::from_pem(&ca)?)
-            .connect_timeout(Duration::from_secs(5))
-            .timeout(Duration::from_secs(75))
-            .build()?;
-        Some(events::WatchConfig {
-            client,
-            origin,
-            namespace,
-            configmap,
-            api_base: "https://kubernetes.default.svc".into(),
-            token_file: "/var/run/secrets/kubernetes.io/serviceaccount/token".into(),
-        })
-    } else {
-        None
-    };
     let app = Arc::new(App {
         auth: Box::new(ForgejoAuthorizer {
             client,
             base: env::var("UIQUQU_FORGEJO_URL")?.trim_end_matches('/').into(),
         }),
-        source: Box::new(FileSource {
-            path: env::var("UIQUQU_STATE_FILE")?,
-        }),
+        source: state_source()?,
         repository: env::var("UIQUQU_REPOSITORY")?,
-        watch,
     });
     let router = Router::new()
         .route("/uiququ/api/{owner}/{repo}", get(status))
@@ -181,17 +195,19 @@ mod tests {
         invalid: bool,
     }
     impl StateSource for Source {
-        fn read(&self) -> Result<Vec<QueueItem>, String> {
-            self.calls.fetch_add(1, Ordering::SeqCst);
-            if self.invalid {
-                Err("bad state".into())
-            } else {
-                Ok(vec![QueueItem {
-                    pull_request: 42,
-                    position: Some(1),
-                    status: "testing".into(),
-                }])
-            }
+        fn read(&self) -> ReadFuture<'_> {
+            Box::pin(async move {
+                self.calls.fetch_add(1, Ordering::SeqCst);
+                if self.invalid {
+                    Err("bad state".into())
+                } else {
+                    Ok(vec![QueueItem {
+                        pull_request: 42,
+                        position: Some(1),
+                        status: uiququ::TrainStatus::Testing,
+                    }])
+                }
+            })
         }
     }
     async fn call(
@@ -208,7 +224,6 @@ mod tests {
                 invalid,
             }),
             repository: "example/project".into(),
-            watch: None,
         });
         let mut headers = HeaderMap::new();
         if cookie {
@@ -218,6 +233,25 @@ mod tests {
             status(State(app), Path(("example".into(), repo.into())), headers).await;
         (code, body, calls.load(Ordering::SeqCst))
     }
+    #[tokio::test]
+    async fn file_source_reads_the_wrapped_state_without_a_watch() {
+        let path = env::temp_dir().join(format!("ququ-file-source-{}", std::process::id()));
+        tokio::fs::write(
+            &path,
+            r#"{"version":7,"state":{"version":1,"queue":[{"iid":42}],"cars":[]}}"#,
+        )
+        .await
+        .unwrap();
+        let source: Box<dyn StateSource> = Box::new(FileSource {
+            path: path.to_string_lossy().into_owned(),
+        });
+        let items = source.read().await.unwrap();
+        tokio::fs::remove_file(path).await.unwrap();
+        assert_eq!(items[0].pull_request, 42);
+        assert!(source.watch().is_none());
+        assert!(source.read().await.is_err());
+    }
+
     #[tokio::test]
     async fn authorized_viewer_gets_projected_data() {
         let (code, body, reads) = call(true, true, "project", false).await;
