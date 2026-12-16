@@ -5,6 +5,10 @@ use serde_json::Value;
 use sha2::Sha256;
 
 type HmacSha256 = Hmac<Sha256>;
+const MAX_DELIVERIES: usize = 1024;
+const RETRY_DELAY_SECS: u64 = 60;
+const ACTIVE_CHECK_SECS: u64 = 60;
+const IDLE_CHECK_SECS: u64 = 600;
 
 /// Authentication covers the exact raw body, before parsing any untrusted JSON.
 pub fn valid_event(secret: &[u8], headers: &HeaderMap, body: &[u8], repository: &str) -> bool {
@@ -74,7 +78,6 @@ pub fn successful_tick(log: &str) -> Option<String> {
                     .and_then(Value::as_str)
                     .map(str::to_owned)
             }
-            Some("error" | "conflict" | "halted") => outcome = None,
             _ => outcome = None,
         }
     }
@@ -96,7 +99,8 @@ pub fn successful_tick(log: &str) -> Option<String> {
 #[derive(Debug, PartialEq, Eq)]
 pub enum Decision {
     Wait,
-    Reserve(i64),
+    Reserve,
+    RetryFailed,
     Start(i64),
     Finish(i64),
     RemoveCompletedJob,
@@ -107,8 +111,9 @@ pub fn decide(requested: i64, completed: i64, running: Option<i64>, job: Job) ->
     match (running, job) {
         (Some(n), Job::Missing) => Decision::Start(n),
         (Some(n), Job::Succeeded) => Decision::Finish(n),
-        (Some(_), Job::Running | Job::Failed | Job::Deleting) => Decision::Wait,
-        (None, Job::Missing) if requested > completed => Decision::Reserve(requested),
+        (Some(_), Job::Failed) => Decision::RetryFailed,
+        (Some(_), Job::Running | Job::Deleting) => Decision::Wait,
+        (None, Job::Missing) if requested > completed => Decision::Reserve,
         (None, Job::Missing) => Decision::Wait,
         (None, Job::Succeeded | Job::Failed) => Decision::RemoveCompletedJob,
         (None, Job::Running | Job::Deleting) => Decision::Wait,
@@ -158,7 +163,7 @@ impl Work {
             || self
                 .running
                 .is_some_and(|v| v <= self.completed || v > self.requested)
-            || self.deliveries.len() > 1024
+            || self.deliveries.len() > MAX_DELIVERIES
         {
             return Err("invalid coordinator state");
         }
@@ -170,7 +175,7 @@ impl Work {
         }
         self.requested = self.requested.saturating_add(1);
         self.deliveries.push(delivery.to_owned());
-        if self.deliveries.len() > 1024 {
+        if self.deliveries.len() > MAX_DELIVERIES {
             self.deliveries.remove(0);
         }
         true
@@ -191,6 +196,9 @@ impl Work {
             false
         }
     }
+    pub fn defer_retry(&mut self, now: u64) {
+        self.next_retry = now.saturating_add(RETRY_DELAY_SECS);
+    }
     pub fn finish(&mut self, sequence: i64, result: &str, now: u64) -> bool {
         if self.running != Some(sequence) {
             return false;
@@ -198,7 +206,11 @@ impl Work {
         self.completed = sequence;
         self.running = None;
         self.last_result = Some(result.to_owned());
-        self.next_check = now.saturating_add(if result == "idle" { 600 } else { 60 });
+        self.next_check = now.saturating_add(if result == "idle" {
+            IDLE_CHECK_SECS
+        } else {
+            ACTIVE_CHECK_SECS
+        });
         self.next_retry = 0;
         true
     }
@@ -224,19 +236,31 @@ mod tests {
         assert!(w.validate().is_ok());
     }
     #[test]
+    fn failed_pass_is_deferred_without_losing_pending_work() {
+        let mut work = Work::default();
+        assert!(work.reserve());
+        assert!(work.deliver("later-event"));
+        work.defer_retry(100);
+        assert_eq!(work.next_retry, 160);
+        assert_eq!(
+            (work.requested, work.completed, work.running),
+            (2, 0, Some(1))
+        );
+    }
+    #[test]
     fn decision_recovers_every_crash_boundary_without_overlapping_jobs() {
         assert_eq!(decide(0, 0, None, Job::Missing), Decision::Wait);
-        assert_eq!(decide(2, 0, None, Job::Missing), Decision::Reserve(2));
+        assert_eq!(decide(2, 0, None, Job::Missing), Decision::Reserve);
         assert_eq!(decide(3, 0, Some(2), Job::Missing), Decision::Start(2));
         assert_eq!(decide(3, 0, Some(2), Job::Running), Decision::Wait);
         assert_eq!(decide(3, 0, Some(2), Job::Deleting), Decision::Wait);
-        assert_eq!(decide(3, 0, Some(2), Job::Failed), Decision::Wait);
+        assert_eq!(decide(3, 0, Some(2), Job::Failed), Decision::RetryFailed);
         assert_eq!(decide(3, 0, Some(2), Job::Succeeded), Decision::Finish(2));
         assert_eq!(
             decide(3, 2, None, Job::Succeeded),
             Decision::RemoveCompletedJob
         );
-        assert_eq!(decide(3, 2, None, Job::Missing), Decision::Reserve(3));
+        assert_eq!(decide(3, 2, None, Job::Missing), Decision::Reserve);
     }
     #[test]
     fn ququ_errors_do_not_count_as_success() {

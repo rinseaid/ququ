@@ -131,52 +131,36 @@ async fn load_title(link: Element, url: String, number: u64) -> Result<(), JsVal
     Ok(())
 }
 
-async fn refresh(
-    panel: Element,
-    owner: String,
-    repo: String,
-    pr: Option<u64>,
-    state: Rc<RefreshState>,
-    force: bool,
-) -> Result<(), JsValue> {
+async fn fetch_snapshot(owner: &str, repo: &str) -> Result<Vec<Item>, JsValue> {
     let window = web_sys::window().ok_or("window unavailable")?;
-    let document = window.document().ok_or("document unavailable")?;
-    let body = panel
-        .query_selector(".uiququ-body")?
-        .ok_or("panel unavailable")?;
-    if state.last.borrow().is_none() {
-        body.set_text_content(Some("Loading merge train…"));
-    }
     let url = format!("/uiququ/api/{owner}/{repo}");
-    let result = async {
-        let response: Response = JsFuture::from(window.fetch_with_str(&url))
-            .await?
-            .dyn_into()?;
-        if !response.ok() {
-            return Err(JsValue::from_str("status unavailable"));
-        }
-        let text = JsFuture::from(response.text()?)
-            .await?
-            .as_string()
-            .ok_or("invalid response")?;
-        let items: Vec<Item> = serde_json::from_str(&text).map_err(|_| "invalid response")?;
-        Ok::<_, JsValue>(items)
+    let response: Response = JsFuture::from(window.fetch_with_str(&url))
+        .await?
+        .dyn_into()?;
+    if !response.ok() {
+        return Err(JsValue::from_str("status unavailable"));
     }
-    .await;
-    let snapshot = match result {
-        Ok(items) => Snapshot::Available(items),
-        Err(_) => Snapshot::Unavailable,
-    };
-    if !force && state.last.borrow().as_ref() == Some(&snapshot) {
-        return Ok(());
-    }
-    *state.last.borrow_mut() = Some(snapshot.clone());
+    let text = JsFuture::from(response.text()?)
+        .await?
+        .as_string()
+        .ok_or("invalid response")?;
+    serde_json::from_str(&text).map_err(|_| JsValue::from_str("invalid response"))
+}
+
+fn render_snapshot(
+    document: &Document,
+    body: &Element,
+    owner: &str,
+    repo: &str,
+    pr: Option<u64>,
+    snapshot: &Snapshot,
+) -> Result<(), JsValue> {
     body.set_text_content(None);
     match snapshot {
         Snapshot::Unavailable => {
             body.append_child(
                 &node(
-                    &document,
+                    document,
                     "p",
                     "Merge train status unavailable. Try refreshing.",
                 )?
@@ -185,16 +169,16 @@ async fn refresh(
         }
         Snapshot::Available(items) => {
             if items.is_empty() {
-                body.append_child(&node(&document, "p", "The merge train is empty.")?.into())?;
+                body.append_child(&node(document, "p", "The merge train is empty.")?.into())?;
             }
             if let Some(current) = pr {
                 if !items.is_empty() && !items.iter().any(|item| item.pull_request == current) {
                     body.append_child(
-                        &node(&document, "p", "This pull request is not in the train.")?.into(),
+                        &node(document, "p", "This pull request is not in the train.")?.into(),
                     )?;
                 }
             }
-            for item in &items {
+            for item in items {
                 let row = document.create_element("div")?;
                 let current = pr == Some(item.pull_request);
                 row.set_class_name(if current {
@@ -207,7 +191,7 @@ async fn refresh(
                 dot.set_class_name(&format!("uiququ-dot {indicator}"));
                 dot.set_attribute("aria-hidden", "true")?;
                 row.append_child(&dot)?;
-                let link = node(&document, "a", &format!("#{}", item.pull_request))?;
+                let link = node(document, "a", &format!("#{}", item.pull_request))?;
                 let url = format!("/{owner}/{repo}/pulls/{}", item.pull_request);
                 link.set_attribute("href", &url)?;
                 row.append_child(&link)?;
@@ -217,7 +201,7 @@ async fn refresh(
                 };
                 row.append_child(&document.create_text_node(&status))?;
                 if current {
-                    let marker = node(&document, "span", "This pull request")?;
+                    let marker = node(document, "span", "This pull request")?;
                     marker.set_class_name("uiququ-current-label");
                     row.append_child(&marker)?;
                 }
@@ -229,6 +213,36 @@ async fn refresh(
             }
         }
     }
+    Ok(())
+}
+
+async fn refresh(
+    panel: Element,
+    owner: String,
+    repo: String,
+    pr: Option<u64>,
+    state: Rc<RefreshState>,
+    force: bool,
+) -> Result<(), JsValue> {
+    let document = web_sys::window()
+        .ok_or("window unavailable")?
+        .document()
+        .ok_or("document unavailable")?;
+    let body = panel
+        .query_selector(".uiququ-body")?
+        .ok_or("panel unavailable")?;
+    if state.last.borrow().is_none() {
+        body.set_text_content(Some("Loading merge train…"));
+    }
+    let snapshot = match fetch_snapshot(&owner, &repo).await {
+        Ok(items) => Snapshot::Available(items),
+        Err(_) => Snapshot::Unavailable,
+    };
+    if !force && state.last.borrow().as_ref() == Some(&snapshot) {
+        return Ok(());
+    }
+    render_snapshot(&document, &body, &owner, &repo, pr, &snapshot)?;
+    *state.last.borrow_mut() = Some(snapshot);
     Ok(())
 }
 

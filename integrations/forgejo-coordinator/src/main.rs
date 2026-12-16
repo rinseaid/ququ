@@ -192,6 +192,14 @@ impl App {
             .text()
             .await?)
     }
+    async fn retry_job(&self, job: &Value, now: u64) -> Result<(), AnyError> {
+        self.update(|work| {
+            work.defer_retry(now);
+            true
+        })
+        .await?;
+        self.delete_job(job).await
+    }
     async fn step(&self) -> Result<(), AnyError> {
         let now = now()?;
         let work = self.update(|w| w.schedule_if_due(now)).await?;
@@ -212,18 +220,13 @@ impl App {
             }
         }
         match decide(work.requested, work.completed, work.running, job) {
-            Decision::Wait if job == Job::Failed => {
+            Decision::RetryFailed => {
                 eprintln!("QuQu job failed; retrying the reserved pass in 60 seconds");
-                self.update(|w| {
-                    w.next_retry = now.saturating_add(60);
-                    true
-                })
-                .await?;
-                self.delete_job(object.as_ref().ok_or("job missing")?)
+                self.retry_job(object.as_ref().ok_or("job missing")?, now)
                     .await?;
             }
             Decision::Wait => (),
-            Decision::Reserve(_) => {
+            Decision::Reserve => {
                 self.update(|w| w.reserve()).await?;
             }
             Decision::Start(seq) if now >= work.next_retry => {
@@ -242,12 +245,7 @@ impl App {
                     eprintln!(
                         "QuQu job did not report a successful final tick; retrying in 60 seconds"
                     );
-                    self.update(|w| {
-                        w.next_retry = now.saturating_add(60);
-                        true
-                    })
-                    .await?;
-                    self.delete_job(object).await?;
+                    self.retry_job(object, now).await?;
                     return Ok(());
                 };
                 self.update(|w| w.finish(seq, &result, now)).await?;
@@ -468,6 +466,15 @@ mod tests {
         app.step().await.unwrap();
         assert!(state.lock().unwrap().job.is_none());
         assert_eq!(state.lock().unwrap().work.running, Some(3));
+        state.lock().unwrap().job = Some(
+            json!({"metadata":{"uid":"failed","annotations":{"ququ-sequence":"3"}},"status":{"conditions":[{"type":"Failed","status":"True"}]}}),
+        );
+        app.step().await.unwrap();
+        assert!(state.lock().unwrap().job.is_none());
+        assert_eq!(state.lock().unwrap().work.running, Some(3));
+        assert!(state.lock().unwrap().work.next_retry > now().unwrap());
+        app.step().await.unwrap();
+        assert!(state.lock().unwrap().job.is_none());
         server.abort();
         std::fs::remove_file(token).unwrap();
     }
