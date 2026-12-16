@@ -1,0 +1,34 @@
+# One service, any number of repositories. Each [[repo]] gets its own thread, state and clone.
+listen = "0.0.0.0:8080"   # webhooks, the panel and /healthz
+poll_seconds = 60         # fallback when a webhook is missed
+state_dir = "/state"      # file state; delete and set state_namespace below for ConfigMaps
+work_dir = "/work"
+
+[defaults]                # applies to every repo unless it says otherwise
+url = "http://forgejo:3000"
+user = "your-train-bot"
+token_file = "/secrets/token"
+webhook_secret_file = "/secrets/webhook"   # 16 bytes or more
+committer_email = "your-train-bot@noreply.example.org"
+# Only after enabling "autodetect manual merge" on the repository:
+autodetect_manual_merge = true
+# state_namespace = "ququ"
+
+[[repo]]
+name = "first"            # webhook URL: /ququ/hooks/first
+repo = "youruser/first"
+
+[[repo]]
+name = "second"
+repo = "youruser/second"
+target_branch = "trunk"
+depth = 5
+# state_configmap = "ququ-second-state"   # one per repo when using ConfigMaps
+
+[[repo]]
+name = "elsewhere"
+forge = "gitlab"
+url = "https://gitlab.example.org"
+repo = "group/project"
+user = "gitlab-train-bot"
+token_file = "/secrets/gitlab-token"

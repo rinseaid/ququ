@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.2.0 (unreleased)
+
+- Rewritten in Rust. One service trains many repositories from a TOML file; the
+  single-repository `TRAIN_*` form and the state format are unchanged.
+- Early cars (`TRAIN_EARLY_CARS`), and cars behind a retriggered car are rebuilt.
+- Signed webhooks wake a train; polling remains the fallback.
+- Optional status panel for Forgejo pull request pages, and `/healthz`.
+- The branch janitors are now `ququ janitor`.
+- `ququ once` exits non-zero when a pass halts or fails.
+- Failing trains back off up to five minutes.
+
 ## 0.1.1
 
 Post-0.1.0 corrections: the decision-first Choosing section and reference

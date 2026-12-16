@@ -1,3 +1,6 @@
 __pycache__/
 *.pyc
 forgejo-token.txt
+target/
+ququ.toml
+webhook-secret.txt

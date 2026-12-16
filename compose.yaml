@@ -1,30 +1,28 @@
-# Single-host sample: the train container, its token as a file, its state on a
-# named volume with the file store. Edit the environment, put the token in
-# forgejo-token.txt (gitignored by you, never by the image), then:
+# Single-host sample. Copy ququ.example.toml to ququ.toml and edit it (drop the
+# GitLab entry if unused), put the bot token and webhook secret in the two
+# files below (keep them out of git), then:
 #   docker compose up -d
-# GitLab instead of Forgejo: TRAIN_FORGE=gitlab, GITLAB_URL and
-# GITLAB_TOKEN_FILE instead of FORGEJO_URL and FORGEJO_TOKEN_FILE, and
-# TRAIN_PROJECT_PATH plus TRAIN_PROJECT_ID instead of TRAIN_REPO.
 services:
   ququ:
     build: .
-    environment:
-      TRAIN_ENABLED: "true"
-      TRAIN_FORGE: forgejo
-      FORGEJO_URL: http://forgejo:3000
-      FORGEJO_TOKEN_FILE: /run/secrets/forgejo-token
-      TRAIN_REPO: youruser/your-repo
-      TRAIN_USER: your-train-bot
-      TRAIN_COMMITTER_EMAIL: your-train-bot@noreply.example.org
-      TRAIN_STATE_BACKEND: file
-      TRAIN_STATE_FILE: /state/ququ-state.json
+    command: ["--config", "/etc/ququ/ququ.toml"]
+    ports:
+      - "127.0.0.1:8080:8080"
     secrets:
-      - forgejo-token
+      - source: forgejo-token
+        target: /secrets/token
+      - source: webhook-secret
+        target: /secrets/webhook
     volumes:
+      - ./ququ.toml:/etc/ququ/ququ.toml:ro
       - ququ-state:/state
+      - ququ-work:/work
     restart: unless-stopped
 volumes:
   ququ-state:
+  ququ-work:
 secrets:
   forgejo-token:
     file: ./forgejo-token.txt
+  webhook-secret:
+    file: ./webhook-secret.txt

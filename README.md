@@ -59,7 +59,7 @@ Five questions decide it, in order:
    since April 2024, so adopting it means forking or living with stale code. It
    costs a web app and a database, and its state lives outside the forge.
 4. **Free or self-hosted forges, no database, and a merge your branch
-   protection can enforce?** That is QuQu's niche: one Python file, state in a
+   protection can enforce?** That is QuQu's niche: one service binary, state in a
    ConfigMap or a file, and a push as the landing, which a pre-receive hook or
    autodetect manual merge can hold the line on. Every car is a real pipeline
    on the exact commit that will ship, so blame is per car and the shipped
@@ -88,7 +88,7 @@ What each gives up is worth saying plainly, because no row wins everywhere:
 
 |                  | Forges | Batching | What a failure costs | How it merges | Footprint |
 |---|---|---|---|---|---|
-| QuQu | GitLab Free and Premium, Forgejo | Up to a depth of stacks ("cars") at once, each a pipeline on the exact stack commit | The first car that fails while its cars ahead passed is stopped once with a note; the cars behind rebuild | A push; the forge marks requests merged because the push contains their heads | One Python file plus git; state is a ConfigMap or a file |
+| QuQu | GitLab Free and Premium, Forgejo | Up to a depth of stacks ("cars") at once, each a pipeline on the exact stack commit | The first car that fails while its cars ahead passed is stopped once with a note; the cars behind rebuild | A push; the forge marks requests merged because the push contains their heads | One binary plus git and curl; state is a ConfigMap or a file |
 | Marge-bot | GitLab | None: one request at a time, rebased onto the target | Only that request; nothing ahead or behind is affected | The merge API, once its pipeline and approvals pass | Self-hosted bot or hosted service |
 | shunt | Forgejo, Gitea | Ready pull requests batched into one CI run, landed one at a time | On a failed batch run it bisects: the good pull requests land, the bad one bounces | Forgejo's scheduled auto-merge | External service |
 | GitLab merge trains | GitLab Premium and Ultimate | Merged-results pipelines that include the requests ahead, several trains at once | The train whose merged-results pipeline fails is dropped and re-queued later | The forge merges on a green train | Premium tier only; absent from Free |
@@ -122,26 +122,51 @@ merge queue](https://docs.github.com/en/repositories/configuring-branches-and-me
 
 ## Run it
 
-One Deployment per trained repository; every behaviour is an environment
-variable. See `deploy/deployment.yaml`, which is commented per variable, and
-"Requirements per platform" above.
+One service trains any number of repositories. List them in a TOML file
+(`ququ.example.toml` is commented) and start it:
 
-    TRAIN_ENABLED=true TRAIN_FORGE=forgejo FORGEJO_URL=http://forgejo:3000 \
-    FORGEJO_TOKEN_FILE=/run/secrets/forgejo-token \
-    TRAIN_REPO=youruser/your-repo TRAIN_USER=your-train-bot \
-    TRAIN_STATE_BACKEND=file TRAIN_STATE_FILE=/var/lib/ququ/state.json \
-    python3 ququ.py
+    ququ --config ququ.toml
 
-The example uses the file store so it runs on a single host; the ConfigMap
-store is the Kubernetes default and `deploy/` shows it. Either store writes
-with compare-and-swap, so two controllers cannot both write. Losing the clone
-is harmless: the controller re-clones and rebuilds what it had not pushed.
-`ququ.py status` prints the state, `ququ.py once` runs a single tick, and
-`ququ.py --version` prints the version.
+Each repository gets its own thread, state and clone, so a broken one holds up
+only itself. Failures back off up to five minutes.
+
+| Command | Does |
+|---|---|
+| `ququ` | runs every train |
+| `ququ once [name]` | one pass; exits non-zero if it halted or failed |
+| `ququ status [name]` | prints the queue and cars |
+| `ququ janitor [name]` | deletes source branches of merged requests (`LOOKBACK_DAYS`, `DRY_RUN=1`) |
+
+A single repository can still be run from the `TRAIN_*` variables below, with
+no file. Build with `cargo build --release`.
+
+### Webhooks
+
+Point each repository's webhook at `/ququ/hooks/<name>` with the secret in
+`webhook_secret_file` (Forgejo: the HMAC secret; GitLab: the secret token).
+Send push, pull request, review, comment and Actions result events. An event
+only wakes the train, which re-reads the forge, so nothing in the payload is
+trusted and a missed event is picked up by the next poll.
+
+### Status panel (Forgejo)
+
+Route `/ququ/` on the Forgejo origin to the service and add one line to
+Forgejo's `custom/templates/custom/footer.tmpl`:
+
+    <script src="/ququ/panel.js" defer></script>
+
+It shows the train on the pull request list and on each pull request, for every
+configured repository. A viewer must be signed in and able to see the
+repository; the service checks by presenting the viewer's cookie to Forgejo and
+remembers the answer for 30 seconds. The service therefore handles session
+cookies: keep it on a trusted network, behind the Forgejo proxy.
+
+The webhook and panel ideas come from pull request 1 by thepont.
 
 ## Configuration
 
-Every knob is an environment variable. Required per forge: `FORGEJO_URL` or
+These apply to the single-repository form. The TOML file uses the same names in
+lower case without the `TRAIN_` prefix. Required per forge: `FORGEJO_URL` or
 `GITLAB_URL`, `FORGEJO_TOKEN_FILE` or `GITLAB_TOKEN_FILE`, and the repository
 (`TRAIN_REPO` for Forgejo, `TRAIN_PROJECT_PATH` plus `TRAIN_PROJECT_ID` for
 GitLab). The rest have defaults:
@@ -153,6 +178,7 @@ GitLab). The rest have defaults:
 | `TRAIN_USER` | required | the bot account the token belongs to |
 | `TRAIN_TARGET_BRANCH` | `main` | the branch cars land on |
 | `TRAIN_DEPTH` | `3` | cars tested at once |
+| `TRAIN_EARLY_CARS` | unset | `true`: test a car while the request's own pipeline still runs; land only after both pass |
 | `TRAIN_REQUIRED_APPROVALS` | `0` | approvals a request needs before a car |
 | `TRAIN_FORGEJO_AUTODETECT_MANUAL_MERGE` | unset | Forgejo halts unless `true` |
 | `TRAIN_CI_TIMEOUT_SECONDS` | `3600` | a car's pipeline budget |
@@ -166,6 +192,8 @@ GitLab). The rest have defaults:
 | `TRAIN_STATE_CONFIGMAP` | `ququ-state` | ConfigMap name |
 | `TRAIN_KUBE_API` | in-cluster | API server override |
 | `TRAIN_STATE_FILE` | required with `file` | state path |
+| `TRAIN_LISTEN` | unset | address for webhooks, panel and `/healthz` |
+| `TRAIN_WEBHOOK_SECRET_FILE` | unset | webhook secret, served at `/ququ/hooks/train` |
 
 ## Running outside Kubernetes
 
@@ -176,21 +204,26 @@ refused exactly like a 409 is, and a crash mid-write leaves the previous state
 intact. One host, one writer: two hosts need the ConfigMap store or something that
 arbitrates between them.
 
-The image is a `Dockerfile` at the repository root: one Python file plus git.
-A single-host compose sample, token as a file and state on a volume, is
-`compose.yaml`.
+The image is a `Dockerfile` at the repository root: one binary, plus `git` and `curl`.
+A single-host compose sample is `compose.yaml`.
 
 ## Deploying on Kubernetes
 
-`deploy/` holds `deployment.yaml` (one commented Deployment per trained
-repository) and `rbac.yaml` (the ServiceAccount and the one Role it needs).
-The root `kustomization.yaml` generates the code ConfigMap from the
-repository's `ququ.py` and pulls both in, so manifest and controller cannot
-drift. Create the token Secret, edit the names, then `kubectl apply -k .`.
+`deploy/` holds `deployment.yaml` (one Deployment and Service for every
+repository) and `rbac.yaml`. The root `kustomization.yaml` adds your
+`ququ.toml` as a ConfigMap. Create the Secret `ququ-secrets`, then
+`kubectl apply -k .`.
+
+### Moving from the Python controller
+
+The state format and `TRAIN_*` variables are unchanged. For each train: stop the
+Python Deployment, list the repository in `ququ.toml` with the same state
+ConfigMap or file, then start the service. Do not run both on one train.
+Rolling back is the reverse.
 
 ## Releases
 
-Versions are tags; `ququ.py --version` reports the running one and
+Versions are tags; `ququ --version` reports the running one and
 `CHANGELOG.md` records what shipped. A tag push runs the suites and, where the
 runner has a docker daemon, builds and pushes the image as the tag to your
 forge's own container registry; that job tolerates failure on runners without
@@ -203,10 +236,13 @@ purpose.
 
 ## Testing
 
-    python3 test_ququ.py            # fake GitLab, in-process
-    python3 test_ququ_forgejo.py    # fake Forgejo, in-process
-    python3 test_branch_janitor_forgejo.py
-    python3 test_live_acceptance.py # the acceptance adapters, offline
+    cargo test
+    cargo build && python3 conformance.py
+
+`conformance.py` runs the scenarios in `test_ququ.py` and
+`test_ququ_forgejo.py` against the binary: fake forges over HTTP, real git, and
+the process killed to simulate crashes. `ququ.py` stays as the reference until
+the trains have moved over.
 
 `live_acceptance.py` runs the train against a real repository you own, both
 backends, and asserts outcomes end to end. Read it before running it: it opens
@@ -223,7 +259,7 @@ QuQu pushes to your target branch, rewrites source branches at landing and
 closes merge requests it drops. Run `live_acceptance.py` against a scratch
 repository first, keep the push restriction and the tested-commit hook in place
 where your forge supports them, and read the landing sequence in the module
-docstring of `ququ.py` before enabling it on a repository you care about.
+docs of `src/train.rs` before enabling it on a repository you care about.
 
 ## License
 
