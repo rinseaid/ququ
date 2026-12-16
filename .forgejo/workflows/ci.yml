@@ -9,10 +9,10 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: https://github.com/dtolnay/rust-toolchain@stable
         with:
           targets: wasm32-unknown-unknown
-      - uses: browser-actions/setup-chrome@v2
+      - uses: https://github.com/browser-actions/setup-chrome@v2
         id: chrome
       - name: Test coordinator and status services
         run: |
