@@ -176,7 +176,7 @@ pub enum Decision {
     Reserve,
     Start(Sequence),
     Finish(Sequence),
-    RemoveCompletedJob,
+    RemoveCompletedJob(Sequence),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -230,7 +230,7 @@ impl Work {
             (Some(_), Job::Running | Job::Deleting) => Decision::Wait,
             (None, Job::Missing) if self.requested > self.completed => Decision::Reserve,
             (None, Job::Missing) => Decision::Wait,
-            (None, Job::Succeeded | Job::Failed) => Decision::RemoveCompletedJob,
+            (None, Job::Succeeded | Job::Failed) => Decision::RemoveCompletedJob(self.completed),
             (None, Job::Running | Job::Deleting) => Decision::Wait,
         }
     }
@@ -387,7 +387,7 @@ mod tests {
         );
         assert_eq!(
             decide(3, 2, None, Job::Succeeded),
-            Decision::RemoveCompletedJob
+            Decision::RemoveCompletedJob(Sequence(2))
         );
         assert_eq!(decide(3, 2, None, Job::Missing), Decision::Reserve);
     }

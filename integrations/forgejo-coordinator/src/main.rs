@@ -6,7 +6,6 @@ use axum::{
     Router,
 };
 use ququ_coordinator::{valid_event, Timestamp};
-use serde_json::Value;
 mod coordinator;
 mod kubernetes;
 use coordinator::Coordinator;
@@ -25,6 +24,16 @@ struct App {
     secret: Vec<u8>,
 }
 impl App {
+    async fn run_worker(self: Arc<Self>) {
+        let mut interval = tokio::time::interval(Duration::from_secs(5));
+        loop {
+            interval.tick().await;
+            if let Err(e) = self.step().await {
+                eprintln!("coordinator: {e}");
+            }
+        }
+    }
+
     async fn step(&self) -> Result<(), AnyError> {
         self.coordinator.step(now()?).await
     }
@@ -60,51 +69,13 @@ async fn main() -> Result<(), AnyError> {
     if secret.len() < 32 {
         return Err("webhook secret must be at least 32 bytes".into());
     }
-    let kube_ca = std::fs::read("/var/run/secrets/kubernetes.io/serviceaccount/ca.crt")?;
-    let http = reqwest::Client::builder()
-        .add_root_certificate(reqwest::Certificate::from_pem(&kube_ca)?)
-        .timeout(Duration::from_secs(10))
-        .build()?;
-    let job_template: Value =
-        serde_json::from_slice(&std::fs::read(env::var("QUQU_JOB_TEMPLATE")?)?)?;
-    let namespace = env::var("QUQU_NAMESPACE")?;
-    let job_name = env::var("QUQU_JOB_NAME")?;
-    if job_template
-        .pointer("/metadata/name")
-        .and_then(Value::as_str)
-        != Some(job_name.as_str())
-        || job_template
-            .pointer("/metadata/namespace")
-            .and_then(Value::as_str)
-            != Some(namespace.as_str())
-    {
-        return Err("job template identity mismatch".into());
-    }
-    let kube = Kubernetes {
-        http,
-        base: "https://kubernetes.default.svc".into(),
-        namespace,
-        job_name,
-        work_name: env::var("QUQU_WORK_NAME")?,
-        token_file: "/var/run/secrets/kubernetes.io/serviceaccount/token".into(),
-        job_template,
-    };
-    kube.work().await?; // Missing, corrupt or incompatible state must fail closed.
+    let kube = Kubernetes::in_cluster().await?;
     let app = Arc::new(App {
         coordinator: Coordinator { backend: kube },
         repository: env::var("QUQU_REPOSITORY")?,
         secret,
     });
-    let worker = app.clone();
-    tokio::spawn(async move {
-        let mut interval = tokio::time::interval(Duration::from_secs(5));
-        loop {
-            interval.tick().await;
-            if let Err(e) = worker.step().await {
-                eprintln!("coordinator: {e}");
-            }
-        }
-    });
+    tokio::spawn(app.clone().run_worker());
     let router = Router::new()
         .route("/hooks/forgejo", post(webhook))
         .layer(DefaultBodyLimit::max(1024 * 1024))
@@ -119,7 +90,7 @@ mod tests {
     use super::*;
     use axum::{extract::Request, response::IntoResponse, routing::any};
     use ququ_coordinator::{Sequence, Work};
-    use serde_json::json;
+    use serde_json::{json, Value};
     use std::sync::{
         atomic::{AtomicUsize, Ordering},
         Mutex,

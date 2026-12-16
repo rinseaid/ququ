@@ -1,7 +1,11 @@
-use crate::{coordinator::Backend, AnyError};
+use crate::{
+    coordinator::{Backend, JobHandle},
+    AnyError,
+};
 use axum::http::StatusCode;
 use ququ_coordinator::{Job, Sequence, Work};
 use serde_json::{json, Value};
+use std::{env, time::Duration};
 
 pub(crate) struct Kubernetes {
     pub(crate) http: reqwest::Client,
@@ -13,7 +17,44 @@ pub(crate) struct Kubernetes {
     pub(crate) job_template: Value,
 }
 
+fn validate_template(template: &Value, namespace: &str, job_name: &str) -> Result<(), AnyError> {
+    if template.pointer("/metadata/name").and_then(Value::as_str) != Some(job_name)
+        || template
+            .pointer("/metadata/namespace")
+            .and_then(Value::as_str)
+            != Some(namespace)
+    {
+        return Err("job template identity mismatch".into());
+    }
+    Ok(())
+}
+
 impl Kubernetes {
+    pub(crate) async fn in_cluster() -> Result<Self, AnyError> {
+        let namespace = env::var("QUQU_NAMESPACE")?;
+        let job_name = env::var("QUQU_JOB_NAME")?;
+        let job_template = serde_json::from_slice(&std::fs::read(env::var("QUQU_JOB_TEMPLATE")?)?)?;
+        validate_template(&job_template, &namespace, &job_name)?;
+
+        let ca = std::fs::read("/var/run/secrets/kubernetes.io/serviceaccount/ca.crt")?;
+        let http = reqwest::Client::builder()
+            .add_root_certificate(reqwest::Certificate::from_pem(&ca)?)
+            .timeout(Duration::from_secs(10))
+            .build()?;
+        let backend = Self {
+            http,
+            base: "https://kubernetes.default.svc".into(),
+            namespace,
+            job_name,
+            work_name: env::var("QUQU_WORK_NAME")?,
+            token_file: "/var/run/secrets/kubernetes.io/serviceaccount/token".into(),
+            job_template,
+        };
+        // Validate persistent state before accepting webhooks or starting the worker.
+        backend.work().await?;
+        Ok(backend)
+    }
+
     fn token(&self) -> Result<String, AnyError> {
         Ok(std::fs::read_to_string(&self.token_file)?)
     }
@@ -45,7 +86,7 @@ impl Kubernetes {
             self.namespace, self.work_name
         )
     }
-    pub(crate) async fn work(&self) -> Result<(Value, Work), AnyError> {
+    async fn work(&self) -> Result<(Value, Work), AnyError> {
         let cm = self
             .get(&self.work_path())
             .await?
@@ -66,8 +107,57 @@ impl Kubernetes {
     }
 }
 
+pub(crate) struct KubernetesJob(Value);
+
+impl KubernetesJob {
+    fn uid(&self) -> Result<&str, AnyError> {
+        self.0
+            .pointer("/metadata/uid")
+            .and_then(Value::as_str)
+            .ok_or_else(|| "job uid missing".into())
+    }
+
+    fn condition(&self, name: &str) -> bool {
+        self.0
+            .pointer("/status/conditions")
+            .and_then(Value::as_array)
+            .is_some_and(|conditions| {
+                conditions
+                    .iter()
+                    .any(|c| c["type"] == name && c["status"] == "True")
+            })
+    }
+}
+
+impl JobHandle for KubernetesJob {
+    fn status(&self) -> Job {
+        if self
+            .0
+            .pointer("/metadata/deletionTimestamp")
+            .is_some_and(|t| !t.is_null())
+        {
+            Job::Deleting
+        } else if self.condition("Complete") {
+            Job::Succeeded
+        } else if self.condition("Failed") {
+            Job::Failed
+        } else {
+            Job::Running
+        }
+    }
+
+    fn sequence(&self) -> Result<Sequence, AnyError> {
+        Ok(self
+            .0
+            .pointer("/metadata/annotations/ququ-sequence")
+            .and_then(Value::as_str)
+            .ok_or("job sequence missing")?
+            .parse()?)
+    }
+}
+
 impl Backend for Kubernetes {
-    type JobHandle = Value;
+    type JobHandle = KubernetesJob;
 
     // Versioned replace gives event delivery and the coordinator the same atomic update boundary.
     async fn update<F>(&self, mut edit: F) -> Result<Work, AnyError>
@@ -98,59 +188,16 @@ impl Backend for Kubernetes {
         }
         Err("too many work ConfigMap conflicts".into())
     }
-    async fn job(&self) -> Result<(Job, Option<Self::JobHandle>), AnyError> {
-        let Some(value) = self.get(&self.job_path()).await? else {
-            return Ok((Job::Missing, None));
-        };
-        let status = if !value
-            .pointer("/metadata/deletionTimestamp")
-            .unwrap_or(&Value::Null)
-            .is_null()
-        {
-            Job::Deleting
-        } else if value
-            .pointer("/status/conditions")
-            .and_then(Value::as_array)
-            .is_some_and(|c| {
-                c.iter()
-                    .any(|x| x["type"] == "Complete" && x["status"] == "True")
-            })
-        {
-            Job::Succeeded
-        } else if value
-            .pointer("/status/conditions")
-            .and_then(Value::as_array)
-            .is_some_and(|c| {
-                c.iter()
-                    .any(|x| x["type"] == "Failed" && x["status"] == "True")
-            })
-        {
-            Job::Failed
-        } else {
-            Job::Running
-        };
-        Ok((status, Some(value)))
-    }
-    fn job_sequence(job: &Self::JobHandle) -> Result<Sequence, AnyError> {
-        Ok(job
-            .pointer("/metadata/annotations/ququ-sequence")
-            .and_then(Value::as_str)
-            .ok_or("job sequence missing")?
-            .parse()?)
+    async fn job(&self) -> Result<Option<Self::JobHandle>, AnyError> {
+        Ok(self.get(&self.job_path()).await?.map(KubernetesJob))
     }
     async fn delete_job(&self, job: &Self::JobHandle) -> Result<(), AnyError> {
-        let uid = job
-            .pointer("/metadata/uid")
-            .and_then(Value::as_str)
-            .ok_or("job uid missing")?;
+        let uid = job.uid()?;
         self.request(reqwest::Method::DELETE, &self.job_path(), Some(json!({"apiVersion":"v1","kind":"DeleteOptions","propagationPolicy":"Foreground","preconditions":{"uid":uid}}))).await?.error_for_status()?;
         Ok(())
     }
     async fn job_log(&self, job: &Self::JobHandle) -> Result<Option<String>, AnyError> {
-        let uid = job
-            .pointer("/metadata/uid")
-            .and_then(Value::as_str)
-            .ok_or("job uid missing")?;
+        let uid = job.uid()?;
         let path = format!(
             "/api/v1/namespaces/{}/pods?labelSelector=job-name%3D{}",
             self.namespace, self.job_name
@@ -193,5 +240,19 @@ impl Backend for Kubernetes {
             .await?
             .error_for_status()?;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn job_template_must_match_both_name_and_namespace() {
+        let template: Value = serde_json::from_str(include_str!("../examples/job.json")).unwrap();
+        assert!(validate_template(&template, "ququ", "ququ-pass").is_ok());
+        assert!(validate_template(&template, "other", "ququ-pass").is_err());
+        assert!(validate_template(&template, "ququ", "other").is_err());
+        assert!(validate_template(&json!({}), "ququ", "ququ-pass").is_err());
     }
 }

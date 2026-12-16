@@ -211,14 +211,8 @@ impl Renderer<'_> {
             "uiququ-row"
         });
         let (label, indicator) = status_details(item.status);
-        let dot = self.document.create_element("span")?;
-        dot.set_class_name(&format!("uiququ-dot {indicator}"));
-        dot.set_attribute("aria-hidden", "true")?;
-        row.append_child(&dot)?;
-        let link = node(&self.document, "a", &format!("#{}", item.pull_request))?;
-        let url = self.repository.pull_path(item.pull_request);
-        link.set_attribute("href", &url)?;
-        row.append_child(&link)?;
+        self.append_indicator(&row, indicator)?;
+        self.append_pull_link(&row, item.pull_request)?;
         let status = match item.position {
             Some(n) => format!(" · Car {n} · {label}"),
             None => format!(" · {label}"),
@@ -230,7 +224,22 @@ impl Renderer<'_> {
             row.append_child(&marker)?;
         }
         self.body.append_child(&row)?;
-        let number = item.pull_request;
+        Ok(())
+    }
+
+    fn append_indicator(&self, row: &Element, indicator: &str) -> Result<(), JsValue> {
+        let dot = self.document.create_element("span")?;
+        dot.set_class_name(&format!("uiququ-dot {indicator}"));
+        dot.set_attribute("aria-hidden", "true")?;
+        row.append_child(&dot)?;
+        Ok(())
+    }
+
+    fn append_pull_link(&self, row: &Element, number: u64) -> Result<(), JsValue> {
+        let link = node(&self.document, "a", &format!("#{number}"))?;
+        let url = self.repository.pull_path(number);
+        link.set_attribute("href", &url)?;
+        row.append_child(&link)?;
         spawn_local(async move {
             let _ = load_title(link, url, number).await;
         });

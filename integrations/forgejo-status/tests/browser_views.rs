@@ -22,6 +22,10 @@ async fn view(Path(scenario): Path<String>) -> Html<String> {
 async fn status(Path(scenario): Path<String>) -> (StatusCode, &'static str) {
     match scenario.as_str() {
         "empty" => (StatusCode::OK, "[]"),
+        "no-title" => (
+            StatusCode::OK,
+            r#"[{"pull_request":45,"position":1,"status":"passed"}]"#,
+        ),
         "absent" => (
             StatusCode::OK,
             r#"[{"pull_request":43,"position":null,"status":"queued"}]"#,
@@ -40,7 +44,7 @@ async fn title(Path((_, number)): Path<(String, u64)>) -> Html<String> {
         42 => "First change",
         43 => "Second change",
         44 => "Third change",
-        _ => "Unknown",
+        _ => return Html(String::new()),
     };
     Html(format!(r#"<meta property="og:title" content="{title}">"#))
 }
@@ -84,7 +88,7 @@ async fn browser_renders_train_states() {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
     let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
-    for scenario in ["multiple", "empty", "absent", "unavailable"] {
+    for scenario in ["multiple", "empty", "absent", "unavailable", "no-title"] {
         let mut command = Command::new(&browser);
         command.args([
             "--headless",
@@ -129,6 +133,13 @@ async fn browser_renders_train_states() {
                         && html.find("Second change") < html.find("Third change"),
                     "train order: {html}"
                 );
+            }
+            "no-title" => {
+                assert!(
+                    html.contains(r#"href="/no-title/project/pulls/45">#45</a>"#),
+                    "{html}"
+                );
+                assert!(html.contains("Car 1 · Passed"), "{html}");
             }
             "empty" => assert!(html.contains("The merge train is empty."), "{html}"),
             "absent" => assert!(
