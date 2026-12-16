@@ -22,7 +22,7 @@ jobs:
         run: |
           cargo install wasm-bindgen-cli --version 0.2.105 --locked
           cargo build --locked --release --target wasm32-unknown-unknown --manifest-path integrations/forgejo-status/browser/Cargo.toml
-          cargo run --locked --manifest-path integrations/forgejo-status/Cargo.toml --bin prepare_assets -- "$(command -v wasm-bindgen)" integrations/forgejo-status/browser/target/wasm32-unknown-unknown/release/uiququ_browser.wasm "$RUNNER_TEMP/uiququ-assets"
+          cargo run --locked --manifest-path integrations/forgejo-status/Cargo.toml --bin prepare_assets -- "${CARGO_HOME:-$HOME/.cargo}/bin/wasm-bindgen" integrations/forgejo-status/browser/target/wasm32-unknown-unknown/release/uiququ_browser.wasm "$RUNNER_TEMP/uiququ-assets"
       - name: Test browser views
         env:
           UIQUQU_CHROMIUM: /usr/bin/chromium
