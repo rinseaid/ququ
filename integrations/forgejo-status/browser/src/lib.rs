@@ -22,7 +22,7 @@ enum Snapshot {
 
 #[derive(Default)]
 struct RefreshState {
-    busy: Cell<bool>,
+    queue: Cell<RefreshQueue>,
     last: RefCell<Option<Snapshot>>,
 }
 
@@ -52,10 +52,41 @@ struct PanelContext {
     refresh: Rc<RefreshState>,
 }
 
-struct RefreshGuard(Rc<RefreshState>);
-impl Drop for RefreshGuard {
-    fn drop(&mut self) {
-        self.0.busy.set(false);
+#[derive(Clone, Copy, Default)]
+enum RefreshQueue {
+    #[default]
+    Idle,
+    Running {
+        pending: Option<bool>,
+    },
+}
+
+impl RefreshState {
+    fn request(&self, force: bool) -> bool {
+        match self.queue.get() {
+            RefreshQueue::Idle => {
+                self.queue.set(RefreshQueue::Running { pending: None });
+                true
+            }
+            RefreshQueue::Running { pending } => {
+                self.queue.set(RefreshQueue::Running {
+                    pending: Some(force || pending.unwrap_or(false)),
+                });
+                false
+            }
+        }
+    }
+
+    fn complete(&self) -> Option<bool> {
+        match self.queue.replace(RefreshQueue::Idle) {
+            RefreshQueue::Running {
+                pending: Some(force),
+            } => {
+                self.queue.set(RefreshQueue::Running { pending: None });
+                Some(force)
+            }
+            _ => None,
+        }
     }
 }
 
@@ -70,10 +101,7 @@ impl Drop for LiveSocket {
     }
 }
 
-fn connect_live(
-    live: &Rc<RefCell<Option<LiveSocket>>>,
-    context: PanelContext,
-) -> Result<(), JsValue> {
+fn connect_live(live: &RefCell<Option<LiveSocket>>, context: PanelContext) -> Result<(), JsValue> {
     if live
         .borrow()
         .as_ref()
@@ -156,95 +184,92 @@ async fn fetch_snapshot(repository: &Repository) -> Result<Vec<Item>, JsValue> {
     serde_json::from_str(&text).map_err(|_| JsValue::from_str("invalid response"))
 }
 
-fn render_row(
-    document: &Document,
-    body: &Element,
-    repository: &Repository,
-    current_pr: Option<u64>,
-    item: &Item,
-) -> Result<(), JsValue> {
-    let row = document.create_element("div")?;
-    let current = current_pr == Some(item.pull_request);
-    row.set_class_name(if current {
-        "uiququ-row current"
-    } else {
-        "uiququ-row"
-    });
-    let (label, indicator) = status_details(&item.status);
-    let dot = document.create_element("span")?;
-    dot.set_class_name(&format!("uiququ-dot {indicator}"));
-    dot.set_attribute("aria-hidden", "true")?;
-    row.append_child(&dot)?;
-    let link = node(document, "a", &format!("#{}", item.pull_request))?;
-    let url = repository.pull_path(item.pull_request);
-    link.set_attribute("href", &url)?;
-    row.append_child(&link)?;
-    let status = match item.position {
-        Some(n) => format!(" · Car {n} · {label}"),
-        None => format!(" · {label}"),
-    };
-    row.append_child(&document.create_text_node(&status))?;
-    if current {
-        let marker = node(document, "span", "This pull request")?;
-        marker.set_class_name("uiququ-current-label");
-        row.append_child(&marker)?;
-    }
-    body.append_child(&row)?;
-    let number = item.pull_request;
-    spawn_local(async move {
-        let _ = load_title(link, url, number).await;
-    });
-    Ok(())
+struct Renderer<'a> {
+    document: Document,
+    body: Element,
+    repository: &'a Repository,
+    pull_request: Option<u64>,
 }
 
-fn render_items(
-    document: &Document,
-    body: &Element,
-    repository: &Repository,
-    pr: Option<u64>,
-    items: &[Item],
-) -> Result<(), JsValue> {
-    if items.is_empty() {
-        body.append_child(&node(document, "p", "The merge train is empty.")?.into())?;
-    }
-    if let Some(current) = pr {
-        if !items.is_empty() && !items.iter().any(|item| item.pull_request == current) {
-            body.append_child(
-                &node(document, "p", "This pull request is not in the train.")?.into(),
-            )?;
+impl Renderer<'_> {
+    fn row(&self, item: &Item) -> Result<(), JsValue> {
+        let row = self.document.create_element("div")?;
+        let current = self.pull_request == Some(item.pull_request);
+        row.set_class_name(if current {
+            "uiququ-row current"
+        } else {
+            "uiququ-row"
+        });
+        let (label, indicator) = status_details(&item.status);
+        let dot = self.document.create_element("span")?;
+        dot.set_class_name(&format!("uiququ-dot {indicator}"));
+        dot.set_attribute("aria-hidden", "true")?;
+        row.append_child(&dot)?;
+        let link = node(&self.document, "a", &format!("#{}", item.pull_request))?;
+        let url = self.repository.pull_path(item.pull_request);
+        link.set_attribute("href", &url)?;
+        row.append_child(&link)?;
+        let status = match item.position {
+            Some(n) => format!(" · Car {n} · {label}"),
+            None => format!(" · {label}"),
+        };
+        row.append_child(&self.document.create_text_node(&status))?;
+        if current {
+            let marker = node(&self.document, "span", "This pull request")?;
+            marker.set_class_name("uiququ-current-label");
+            row.append_child(&marker)?;
         }
+        self.body.append_child(&row)?;
+        let number = item.pull_request;
+        spawn_local(async move {
+            let _ = load_title(link, url, number).await;
+        });
+        Ok(())
     }
-    for item in items {
-        render_row(document, body, repository, pr, item)?;
-    }
-    Ok(())
-}
 
-fn render_snapshot(
-    document: &Document,
-    body: &Element,
-    repository: &Repository,
-    pr: Option<u64>,
-    snapshot: &Snapshot,
-) -> Result<(), JsValue> {
-    body.set_text_content(None);
-    match snapshot {
-        Snapshot::Unavailable => {
-            body.append_child(
-                &node(
-                    document,
-                    "p",
-                    "Merge train status unavailable. Try refreshing.",
-                )?
-                .into(),
-            )?;
+    fn items(&self, items: &[Item]) -> Result<(), JsValue> {
+        if items.is_empty() {
+            self.body
+                .append_child(&node(&self.document, "p", "The merge train is empty.")?.into())?;
         }
-        Snapshot::Available(items) => render_items(document, body, repository, pr, items)?,
+        if let Some(current) = self.pull_request {
+            if !items.is_empty() && !items.iter().any(|item| item.pull_request == current) {
+                self.body.append_child(
+                    &node(
+                        &self.document,
+                        "p",
+                        "This pull request is not in the train.",
+                    )?
+                    .into(),
+                )?;
+            }
+        }
+        for item in items {
+            self.row(item)?;
+        }
+        Ok(())
     }
-    Ok(())
+
+    fn render(&self, snapshot: &Snapshot) -> Result<(), JsValue> {
+        self.body.set_text_content(None);
+        match snapshot {
+            Snapshot::Unavailable => {
+                self.body.append_child(
+                    &node(
+                        &self.document,
+                        "p",
+                        "Merge train status unavailable. Try refreshing.",
+                    )?
+                    .into(),
+                )?;
+            }
+            Snapshot::Available(items) => self.items(items)?,
+        }
+        Ok(())
+    }
 }
 
-async fn refresh(context: PanelContext, force: bool) -> Result<(), JsValue> {
+async fn refresh(context: &PanelContext, force: bool) -> Result<(), JsValue> {
     let document = web_sys::window()
         .ok_or("window unavailable")?
         .document()
@@ -263,31 +288,35 @@ async fn refresh(context: PanelContext, force: bool) -> Result<(), JsValue> {
     if !force && context.refresh.last.borrow().as_ref() == Some(&snapshot) {
         return Ok(());
     }
-    render_snapshot(
-        &document,
-        &body,
-        &context.repository,
-        context.pull_request,
-        &snapshot,
-    )?;
+    Renderer {
+        document,
+        body,
+        repository: &context.repository,
+        pull_request: context.pull_request,
+    }
+    .render(&snapshot)?;
     *context.refresh.last.borrow_mut() = Some(snapshot);
     Ok(())
 }
 
 fn request_refresh(context: PanelContext, force: bool) {
-    if context.refresh.busy.replace(true) {
-        return;
+    if context.refresh.request(force) {
+        spawn_local(async move {
+            let mut force = force;
+            loop {
+                let _ = refresh(&context, force).await;
+                let Some(next) = context.refresh.complete() else {
+                    break;
+                };
+                force = next;
+            }
+        });
     }
-    spawn_local(async move {
-        let _guard = RefreshGuard(context.refresh.clone());
-        let _ = refresh(context, force).await;
-    });
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{status_details, RefreshGuard, RefreshState, Repository};
-    use std::rc::Rc;
+    use super::{status_details, RefreshState, Repository};
     #[test]
     fn processing_states_are_animated_and_other_states_are_distinct() {
         assert_eq!(status_details("building"), ("Preparing", "active"));
@@ -297,14 +326,17 @@ mod tests {
     }
 
     #[test]
-    fn refresh_guard_releases_the_in_flight_slot() {
-        let state = Rc::new(RefreshState::default());
-        state.busy.set(true);
-        {
-            let _guard = RefreshGuard(state.clone());
-            assert!(state.busy.get());
-        }
-        assert!(!state.busy.get());
+    fn refreshes_arriving_during_a_fetch_coalesce_without_losing_manual_refresh() {
+        let state = RefreshState::default();
+        assert!(state.request(false));
+        assert!(!state.request(false));
+        assert!(!state.request(true));
+        assert!(!state.request(false));
+        assert_eq!(state.complete(), Some(true));
+        assert!(!state.request(false));
+        assert_eq!(state.complete(), Some(false));
+        assert_eq!(state.complete(), None);
+        assert!(state.request(false));
     }
 
     #[test]
@@ -340,19 +372,7 @@ pub fn start() -> Result<(), JsValue> {
         .get_attribute("data-repo")
         .ok_or("missing repository")?;
     let pr = panel.get_attribute("data-pr").and_then(|v| v.parse().ok());
-    if pr.is_some() {
-        if let Some(target) =
-            document.query_selector(".timeline-item.comment.merge.box > .content")?
-        {
-            target.append_child(&panel)?;
-        } else if let Some(target) = document.query_selector(".issue-content-left .ui.timeline")? {
-            target.append_child(&panel)?;
-        }
-    } else if let Some(target) = document.query_selector(".list-header")? {
-        if let Some(parent) = target.parent_node() {
-            parent.insert_before(&panel, Some(&target))?;
-        }
-    }
+    place_panel(&document, &panel, pr.is_some())?;
     let button = panel
         .query_selector("button")?
         .ok_or("missing refresh button")?;
@@ -362,54 +382,94 @@ pub fn start() -> Result<(), JsValue> {
         pull_request: pr,
         refresh: Rc::new(RefreshState::default()),
     };
-    let live: Rc<RefCell<Option<LiveSocket>>> = Rc::new(RefCell::new(None));
-    let button_context = context.clone();
+    bind_refresh_button(button, context.clone())?;
+    let updates = Rc::new(LiveUpdates {
+        document,
+        connection: RefCell::new(None),
+        context,
+    });
+    updates.install_polling()?;
+    updates.watch_visibility()?;
+    updates.refresh_if_visible();
+    Ok(())
+}
+
+fn place_panel(document: &Document, panel: &Element, pull_request: bool) -> Result<(), JsValue> {
+    if pull_request {
+        if let Some(target) =
+            document.query_selector(".timeline-item.comment.merge.box > .content")?
+        {
+            target.append_child(panel)?;
+        } else if let Some(target) = document.query_selector(".issue-content-left .ui.timeline")? {
+            target.append_child(panel)?;
+        }
+    } else if let Some(target) = document.query_selector(".list-header")? {
+        if let Some(parent) = target.parent_node() {
+            parent.insert_before(panel, Some(&target))?;
+        }
+    }
+    Ok(())
+}
+
+fn bind_refresh_button(button: Element, context: PanelContext) -> Result<(), JsValue> {
     let handler = Closure::<dyn FnMut()>::new(move || {
-        request_refresh(button_context.clone(), true);
+        request_refresh(context.clone(), true);
     });
     button.add_event_listener_with_callback("click", handler.as_ref().unchecked_ref())?;
     handler.forget();
-    let timer_context = context.clone();
-    let timer_document = document.clone();
-    let timer_live = live.clone();
-    let timer = Closure::<dyn FnMut()>::new(move || {
-        if !timer_document.hidden() {
-            let connected = timer_live
+    Ok(())
+}
+
+struct LiveUpdates {
+    document: Document,
+    connection: RefCell<Option<LiveSocket>>,
+    context: PanelContext,
+}
+
+impl LiveUpdates {
+    fn refresh_if_visible(&self) {
+        if self.document.hidden() {
+            self.connection.borrow_mut().take();
+        } else {
+            self.reconnect_and_refresh();
+        }
+    }
+
+    fn reconnect_and_refresh(&self) {
+        let _ = connect_live(&self.connection, self.context.clone());
+        request_refresh(self.context.clone(), false);
+    }
+
+    fn install_polling(self: &Rc<Self>) -> Result<(), JsValue> {
+        let updates = self.clone();
+        let timer = Closure::<dyn FnMut()>::new(move || {
+            let connected = updates
+                .connection
                 .borrow()
                 .as_ref()
                 .is_some_and(|s| s.socket.ready_state() == WebSocket::OPEN);
-            if !connected {
-                let _ = connect_live(&timer_live, timer_context.clone());
-                request_refresh(timer_context.clone(), false);
+            if !updates.document.hidden() && !connected {
+                updates.reconnect_and_refresh();
             }
-        }
-    });
-    web_sys::window()
-        .ok_or("window unavailable")?
-        .set_interval_with_callback_and_timeout_and_arguments_0(
-            timer.as_ref().unchecked_ref(),
-            30_000,
-        )?;
-    timer.forget();
-    let visible_context = context.clone();
-    let visible_document = document.clone();
-    let visible_live = live.clone();
-    let visibility = Closure::<dyn FnMut()>::new(move || {
-        if !visible_document.hidden() {
-            let _ = connect_live(&visible_live, visible_context.clone());
-            request_refresh(visible_context.clone(), false);
-        } else {
-            visible_live.borrow_mut().take();
-        }
-    });
-    document.add_event_listener_with_callback(
-        "visibilitychange",
-        visibility.as_ref().unchecked_ref(),
-    )?;
-    visibility.forget();
-    if !document.hidden() {
-        let _ = connect_live(&live, context.clone());
-        request_refresh(context, false);
+        });
+        web_sys::window()
+            .ok_or("window unavailable")?
+            .set_interval_with_callback_and_timeout_and_arguments_0(
+                timer.as_ref().unchecked_ref(),
+                30_000,
+            )?;
+        timer.forget();
+        Ok(())
     }
-    Ok(())
+
+    fn watch_visibility(self: &Rc<Self>) -> Result<(), JsValue> {
+        let updates = self.clone();
+        let visibility = Closure::<dyn FnMut()>::new(move || updates.refresh_if_visible());
+        self.document.add_event_listener_with_callback(
+            "visibilitychange",
+            visibility.as_ref().unchecked_ref(),
+        )?;
+        visibility.forget();
+        Ok(())
+    }
 }
