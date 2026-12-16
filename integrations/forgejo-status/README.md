@@ -29,3 +29,17 @@ Build and test the Rust service with `cargo test --locked`. Build the browser
 crate for `wasm32-unknown-unknown`, then run the `prepare_assets` binary with
 wasm-bindgen 0.2.105, the compiled wasm path and an output directory. The
 produced assets include generated JavaScript glue and WebAssembly.
+
+The integration CI job runs the browser view test in headless Chromium. To run
+it locally, install the `wasm32-unknown-unknown` target, `wasm-bindgen-cli`
+version 0.2.105 and Chromium, then from the repository root run:
+
+```sh
+cargo build --locked --release --target wasm32-unknown-unknown --manifest-path integrations/forgejo-status/browser/Cargo.toml
+cargo run --locked --manifest-path integrations/forgejo-status/Cargo.toml --bin prepare_assets -- "$(command -v wasm-bindgen)" integrations/forgejo-status/browser/target/wasm32-unknown-unknown/release/uiququ_browser.wasm /tmp/uiququ-assets
+UIQUQU_BROWSER_ASSETS=/tmp/uiququ-assets UIQUQU_CHROMIUM="$(command -v chromium)" cargo test --locked --manifest-path integrations/forgejo-status/Cargo.toml --test browser_views -- --ignored
+```
+
+Set `UIQUQU_BROWSER_NO_SANDBOX=1` only if the local test environment cannot run
+Chromium's sandbox. The fixture server listens on an ephemeral loopback port;
+the tests do not connect to a live Forgejo instance.
