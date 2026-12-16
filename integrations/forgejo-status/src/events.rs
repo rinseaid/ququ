@@ -24,30 +24,62 @@ pub(crate) struct WatchConfig {
 
 impl WatchConfig {
     pub(crate) async fn read_state(&self) -> Result<Vec<uiququ::QueueItem>, String> {
-        let token = tokio::fs::read_to_string(&self.token_file)
-            .await
-            .map_err(|_| "token unavailable")?;
-        let url = format!(
-            "{}/api/v1/namespaces/{}/configmaps/{}",
-            self.api_base, self.namespace, self.configmap
-        );
-        let state: serde_json::Value = self
-            .client
-            .get(url)
-            .bearer_auth(token)
-            .send()
-            .await
-            .map_err(|_| "state unavailable")?
-            .error_for_status()
-            .map_err(|_| "state unavailable")?
-            .json()
-            .await
-            .map_err(|_| "state unavailable")?;
+        let state = self.configmap(&self.read_token().await?).await?;
         let raw = state
             .pointer("/data/state.json")
             .and_then(serde_json::Value::as_str)
             .ok_or("state unavailable")?;
         uiququ::project_state(raw)
+    }
+
+    async fn read_token(&self) -> Result<String, String> {
+        tokio::fs::read_to_string(&self.token_file)
+            .await
+            .map_err(|_| "token unavailable".into())
+    }
+
+    fn configmaps_url(&self) -> String {
+        format!(
+            "{}/api/v1/namespaces/{}/configmaps",
+            self.api_base, self.namespace
+        )
+    }
+
+    async fn configmap(&self, token: &str) -> Result<serde_json::Value, String> {
+        let response = self
+            .client
+            .get(format!("{}/{}", self.configmaps_url(), self.configmap))
+            .bearer_auth(token)
+            .send()
+            .await
+            .map_err(|_| "state unavailable")?;
+        if !response.status().is_success() {
+            return Err("state unavailable".into());
+        }
+        response
+            .json()
+            .await
+            .map_err(|_| "state unavailable".into())
+    }
+
+    async fn changes(&self, token: &str, version: &str) -> Option<reqwest::Response> {
+        let response = self
+            .client
+            .get(self.configmaps_url())
+            .bearer_auth(token)
+            .query(&[
+                ("watch", "true"),
+                (
+                    "fieldSelector",
+                    &format!("metadata.name={}", self.configmap),
+                ),
+                ("resourceVersion", version),
+                ("timeoutSeconds", "60"),
+            ])
+            .send()
+            .await
+            .ok()?;
+        response.status().is_success().then_some(response)
     }
 }
 
@@ -60,112 +92,155 @@ pub(crate) async fn upgrade(
     let Some(watch) = app.watch.clone() else {
         return StatusCode::NOT_FOUND.into_response();
     };
-    if format!("{owner}/{repo}") != app.repository
-        || headers.get(header::ORIGIN).and_then(|h| h.to_str().ok()) != Some(watch.origin.as_str())
-    {
+    if headers.get(header::ORIGIN).and_then(|h| h.to_str().ok()) != Some(watch.origin.as_str()) {
         return StatusCode::NOT_FOUND.into_response();
     }
-    let Some(cookie) = headers
-        .get(header::COOKIE)
-        .and_then(|v| v.to_str().ok())
-        .filter(|v| !v.is_empty())
-    else {
+    let Some(cookie) = app.authorized_cookie(&owner, &repo, &headers).await else {
         return StatusCode::NOT_FOUND.into_response();
     };
-    if !app.auth.can_read(&app.repository, cookie).await {
-        return StatusCode::NOT_FOUND.into_response();
-    }
     let cookie = cookie.to_owned();
     ws.on_upgrade(move |socket| stream(socket, app, watch, cookie))
         .into_response()
 }
 
-async fn notify(socket: &mut WebSocket, app: &App, cookie: &str) -> bool {
-    if !app.auth.can_read(&app.repository, cookie).await {
-        return false;
-    }
-    socket.send(Message::Text("changed".into())).await.is_ok()
+struct Viewer {
+    socket: WebSocket,
+    app: Arc<App>,
+    cookie: String,
 }
 
-async fn stream(mut socket: WebSocket, app: Arc<App>, watch: WatchConfig, cookie: String) {
-    let base = format!(
-        "{}/api/v1/namespaces/{}/configmaps",
-        watch.api_base, watch.namespace
-    );
-    let mut last_version = None::<String>;
-    let mut ping = tokio::time::interval(Duration::from_secs(30));
-    loop {
-        let token = match tokio::fs::read_to_string(&watch.token_file).await {
-            Ok(t) => t,
-            Err(_) => break,
-        };
-        let cm = match watch
-            .client
-            .get(format!("{base}/{}", watch.configmap))
-            .bearer_auth(&token)
-            .send()
+impl Viewer {
+    async fn notify(&mut self) -> bool {
+        if !self
+            .app
+            .auth
+            .can_read(&self.app.repository, &self.cookie)
             .await
         {
-            Ok(r) if r.status().is_success() => match r.json::<serde_json::Value>().await {
-                Ok(cm) => cm,
-                Err(_) => break,
-            },
-            _ => break,
-        };
-        let Some(version) = cm
-            .pointer("/metadata/resourceVersion")
-            .and_then(serde_json::Value::as_str)
-            .map(str::to_owned)
-        else {
-            break;
-        };
-        if last_version.as_ref().is_none_or(|v| v != &version)
-            && !notify(&mut socket, &app, &cookie).await
-        {
-            break;
+            return false;
         }
-        last_version = Some(version.clone());
-        let response = match watch
-            .client
-            .get(&base)
-            .bearer_auth(&token)
-            .query(&[
-                ("watch", "true"),
-                (
-                    "fieldSelector",
-                    &format!("metadata.name={}", watch.configmap),
-                ),
-                ("resourceVersion", &version),
-                ("timeoutSeconds", "60"),
-            ])
-            .send()
+        self.socket
+            .send(Message::Text("changed".into()))
             .await
-        {
-            Ok(r) if r.status().is_success() => r,
-            _ => break,
-        };
+            .is_ok()
+    }
+
+    async fn relay_changes(
+        &mut self,
+        response: reqwest::Response,
+        configmap: &str,
+        last_version: &mut Option<String>,
+        ping: &mut tokio::time::Interval,
+    ) -> WatchEnd {
         let mut stream = response.bytes_stream();
         let mut buffer = Vec::new();
-        'watch: loop {
+        loop {
             tokio::select! {
-                message = socket.recv() => match message { Some(Ok(Message::Close(_))) | None | Some(Err(_)) => return, _ => {} },
-                _ = ping.tick() => if socket.send(Message::Ping(Vec::new().into())).await.is_err() { return; },
+                message = self.socket.recv() => {
+                    if matches!(message, Some(Ok(Message::Close(_))) | None | Some(Err(_))) {
+                        return WatchEnd::Disconnect;
+                    }
+                }
+                _ = ping.tick() => {
+                    if self.socket.send(Message::Ping(Vec::new().into())).await.is_err() {
+                        return WatchEnd::Disconnect;
+                    }
+                }
                 chunk = stream.next() => {
-                    let Some(Ok(bytes)) = chunk else { break };
+                    let Some(Ok(bytes)) = chunk else { return WatchEnd::Reconnect };
                     buffer.extend_from_slice(&bytes);
-                    if buffer.len() > 1_048_576 { return; }
+                    if buffer.len() > 1_048_576 {
+                        return WatchEnd::Disconnect;
+                    }
                     while let Some(end) = buffer.iter().position(|&b| b == b'\n') {
-                        let line: Vec<u8> = buffer.drain(..=end).collect();
-                        let Ok(event) = serde_json::from_slice::<serde_json::Value>(&line) else { return };
-                        let kind = event.get("type").and_then(serde_json::Value::as_str).unwrap_or("");
-                        if kind == "ERROR" { break 'watch; }
-                        if !matches!(kind, "ADDED" | "MODIFIED" | "DELETED") { continue; }
-                        if event.pointer("/object/metadata/name").and_then(serde_json::Value::as_str) != Some(watch.configmap.as_str()) { return; }
-                        if let Some(version) = event.pointer("/object/metadata/resourceVersion").and_then(serde_json::Value::as_str) { last_version = Some(version.to_owned()); }
-                        if !notify(&mut socket, &app, &cookie).await { return; }
+                        let line: Vec<_> = buffer.drain(..=end).collect();
+                        match parse_change(&line, configmap) {
+                            Ok(Change::Ignore) => {}
+                            Ok(Change::Reconnect) => return WatchEnd::Reconnect,
+                            Err(()) => return WatchEnd::Disconnect,
+                            Ok(Change::Notify(version)) => {
+                                if version.is_some() {
+                                    *last_version = version;
+                                }
+                                if !self.notify().await {
+                                    return WatchEnd::Disconnect;
+                                }
+                            }
+                        }
                     }
                 }
             }
+        }
+    }
+}
+
+enum WatchEnd {
+    Reconnect,
+    Disconnect,
+}
+
+enum Change {
+    Ignore,
+    Reconnect,
+    Notify(Option<String>),
+}
+
+fn resource_version(value: &serde_json::Value) -> Option<&str> {
+    value.pointer("/metadata/resourceVersion")?.as_str()
+}
+
+fn parse_change(line: &[u8], configmap: &str) -> Result<Change, ()> {
+    let event: serde_json::Value = serde_json::from_slice(line).map_err(|_| ())?;
+    match event.get("type").and_then(serde_json::Value::as_str) {
+        Some("ERROR") => Ok(Change::Reconnect),
+        Some("ADDED" | "MODIFIED" | "DELETED") => {
+            if event
+                .pointer("/object/metadata/name")
+                .and_then(serde_json::Value::as_str)
+                != Some(configmap)
+            {
+                return Err(());
+            }
+            Ok(Change::Notify(
+                event
+                    .get("object")
+                    .and_then(resource_version)
+                    .map(str::to_owned),
+            ))
+        }
+        _ => Ok(Change::Ignore),
+    }
+}
+
+async fn stream(socket: WebSocket, app: Arc<App>, watch: WatchConfig, cookie: String) {
+    let mut viewer = Viewer {
+        socket,
+        app,
+        cookie,
+    };
+    let mut last_version = None;
+    let mut ping = tokio::time::interval(Duration::from_secs(30));
+    while let Ok(token) = watch.read_token().await {
+        let Ok(configmap) = watch.configmap(&token).await else {
+            break;
+        };
+        let Some(version) = resource_version(&configmap) else {
+            break;
+        };
+        if last_version.as_deref() != Some(version) && !viewer.notify().await {
+            break;
+        }
+        last_version = Some(version.to_owned());
+        let Some(response) = watch.changes(&token, version).await else {
+            break;
+        };
+        if matches!(
+            viewer
+                .relay_changes(response, &watch.configmap, &mut last_version, &mut ping)
+                .await,
+            WatchEnd::Disconnect
+        ) {
+            break;
         }
     }
 }

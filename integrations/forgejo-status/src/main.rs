@@ -53,6 +53,28 @@ struct App {
     watch: Option<events::WatchConfig>,
 }
 
+impl App {
+    async fn authorized_cookie<'a>(
+        &self,
+        owner: &str,
+        repo: &str,
+        headers: &'a HeaderMap,
+    ) -> Option<&'a str> {
+        if format!("{owner}/{repo}") != self.repository {
+            return None;
+        }
+        let cookie = headers
+            .get(header::COOKIE)?
+            .to_str()
+            .ok()
+            .filter(|v| !v.is_empty())?;
+        self.auth
+            .can_read(&self.repository, cookie)
+            .await
+            .then_some(cookie)
+    }
+}
+
 async fn status(
     State(app): State<Arc<App>>,
     Path((owner, repo)): Path<(String, String)>,
@@ -65,17 +87,11 @@ async fn status(
             "unavailable".to_owned(),
         )
     };
-    if format!("{owner}/{repo}") != app.repository {
-        return denied();
-    }
-    let Some(cookie) = headers
-        .get(header::COOKIE)
-        .and_then(|v| v.to_str().ok())
-        .filter(|v| !v.is_empty())
-    else {
-        return denied();
-    };
-    if !app.auth.can_read(&app.repository, cookie).await {
+    if app
+        .authorized_cookie(&owner, &repo, &headers)
+        .await
+        .is_none()
+    {
         return denied();
     }
     let data = match if let Some(watch) = &app.watch {
