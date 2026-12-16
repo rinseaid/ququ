@@ -146,7 +146,7 @@ impl Backend for Kubernetes {
         self.request(reqwest::Method::DELETE, &self.job_path(), Some(json!({"apiVersion":"v1","kind":"DeleteOptions","propagationPolicy":"Foreground","preconditions":{"uid":uid}}))).await?.error_for_status()?;
         Ok(())
     }
-    async fn job_log(&self, job: &Self::JobHandle) -> Result<String, AnyError> {
+    async fn job_log(&self, job: &Self::JobHandle) -> Result<Option<String>, AnyError> {
         let uid = job
             .pointer("/metadata/uid")
             .and_then(Value::as_str)
@@ -166,10 +166,12 @@ impl Backend for Kubernetes {
                     .is_some_and(|refs| refs.iter().any(|r| r["uid"] == uid))
             })
             .collect();
-        if matches.len() != 1 {
-            return Err("job does not have exactly one pod".into());
-        }
-        let pod = matches[0]
+        let pod = match matches.as_slice() {
+            [] => return Ok(None),
+            [pod] => pod,
+            _ => return Err("ambiguous job pods".into()),
+        };
+        let pod = pod
             .pointer("/metadata/name")
             .and_then(Value::as_str)
             .ok_or("pod name missing")?;
@@ -177,12 +179,11 @@ impl Backend for Kubernetes {
             "/api/v1/namespaces/{}/pods/{pod}/log?container=controller",
             self.namespace
         );
-        Ok(self
-            .request(reqwest::Method::GET, &path, None)
-            .await?
-            .error_for_status()?
-            .text()
-            .await?)
+        let response = self.request(reqwest::Method::GET, &path, None).await?;
+        if response.status() == StatusCode::NOT_FOUND {
+            return Ok(None);
+        }
+        Ok(Some(response.error_for_status()?.text().await?))
     }
     async fn start_job(&self, sequence: Sequence) -> Result<(), AnyError> {
         let mut template = self.job_template.clone();

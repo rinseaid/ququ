@@ -61,7 +61,14 @@ use a dedicated namespace without unrelated credentials. Do not run this
 alongside the original continuous controller for the same train.
 
 QuQu `once` may catch an error and still exit zero, so the coordinator checks
-its final tick log and retries unsuccessful runs. Jobs are deleted with
+its final tick log and retries unsuccessful runs. If a completed Job has no
+owned pod or the log returns 404, the coordinator checks up to three times
+at 15-second intervals. The optional `log_retry` field in `work.json` preserves
+the attempts and next check across restarts. After the third miss it retains
+the reservation, deletes the completed Job and retries the same pass after
+60 seconds. A new pass may repeat a reconciliation whose result was lost.
+API failures and ambiguous pod ownership leave the Job in place for inspection.
+Jobs are deleted with
 foreground propagation and a UID precondition. Operators should monitor failed
 Jobs, unavailable webhooks and a work reservation that never completes. If
 pausing, stop the coordinator, wait for any running Job to finish and disappear,

@@ -134,6 +134,8 @@ mod tests {
         unavailable: bool,
         corrupt: bool,
         log: String,
+        missing_pod: bool,
+        log_error: Option<StatusCode>,
     }
     impl Default for Fake {
         fn default() -> Self {
@@ -143,6 +145,8 @@ mod tests {
                 job: None,
                 conflict: false,
                 conflicts_left: 0,
+                missing_pod: false,
+                log_error: None,
                 unavailable: false,
                 corrupt: false,
                 log: "{\"event\":\"tick\",\"result\":\"idle\"}".into(),
@@ -199,10 +203,13 @@ mod tests {
             return (StatusCode::OK, "{}".into());
         }
         if path.ends_with("/pods") {
+            if fake.missing_pod {
+                return (StatusCode::OK, json!({"items":[]}).to_string());
+            }
             return (StatusCode::OK,json!({"items":[{"metadata":{"name":"worker","ownerReferences":[{"uid":"test-uid"}]}}]}).to_string());
         }
         if path.ends_with("/pods/worker/log") {
-            return (StatusCode::OK, fake.log.clone());
+            return (fake.log_error.unwrap_or(StatusCode::OK), fake.log.clone());
         }
         if path.ends_with("/jobs") && method == reqwest::Method::POST {
             assert!(fake.job.is_none(), "overlapping job creation");
@@ -227,35 +234,10 @@ mod tests {
     }
     #[tokio::test]
     async fn coordinator_recovers_conflicts_and_events_during_job() {
-        let state = Arc::new(Mutex::new(Fake {
-            work: Work::default(),
-            version: 1,
-            job: None,
-            conflict: true,
-            ..Fake::default()
-        }));
-        let router = Router::new().fallback(any(fake)).with_state(state.clone());
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let address = listener.local_addr().unwrap();
-        let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
-        let token =
-            std::env::temp_dir().join(format!("ququ-coordinator-test-{}", std::process::id()));
-        std::fs::write(&token, "test").unwrap();
-        let app = App {
-            coordinator: Coordinator {
-                backend: Kubernetes {
-                    http: reqwest::Client::new(),
-                    base: format!("http://{address}"),
-                    namespace: "test".into(),
-                    job_name: "pass".into(),
-                    work_name: "work".into(),
-                    token_file: token.to_string_lossy().into_owned(),
-                    job_template: json!({"metadata":{"name":"pass","namespace":"test","annotations":{}}}),
-                },
-            },
-            repository: "owner/repo".into(),
-            secret: vec![1; 32],
-        };
+        let fixture = Fixture::start().await;
+        let app = fixture.app();
+        let state = &fixture.state;
+        state.lock().unwrap().conflict = true;
         app.step().await.unwrap();
         assert_eq!(state.lock().unwrap().work.running, Some(Sequence(2)));
         app.step().await.unwrap();
@@ -263,8 +245,7 @@ mod tests {
         app.coordinator.deliver("during-job").await.unwrap();
         app.step().await.unwrap();
         assert_eq!(state.lock().unwrap().work.completed, Sequence(0));
-        state.lock().unwrap().job.as_mut().unwrap()["status"] =
-            json!({"conditions":[{"type":"Complete","status":"True"}]});
+        fixture.mark_complete();
         app.step().await.unwrap();
         assert_eq!(state.lock().unwrap().work.completed, Sequence(2));
         assert_eq!(state.lock().unwrap().work.requested, Sequence(3));
@@ -287,8 +268,6 @@ mod tests {
         assert!(state.lock().unwrap().work.next_retry > now().unwrap());
         app.step().await.unwrap();
         assert!(state.lock().unwrap().job.is_none());
-        server.abort();
-        std::fs::remove_file(token).unwrap();
     }
 
     struct Fixture {
@@ -335,12 +314,79 @@ mod tests {
                 secret: vec![1; 32],
             }
         }
+
+        async fn completed_job() -> Self {
+            let fixture = Self::start().await;
+            let app = fixture.app();
+            app.coordinator.step(Timestamp(98)).await.unwrap();
+            app.coordinator.step(Timestamp(99)).await.unwrap();
+            fixture.mark_complete();
+            fixture
+        }
+        fn mark_complete(&self) {
+            self.state.lock().unwrap().job.as_mut().unwrap()["status"] =
+                json!({"conditions":[{"type":"Complete","status":"True"}]});
+        }
     }
     impl Drop for Fixture {
         fn drop(&mut self) {
             self.server.abort();
             let _ = std::fs::remove_file(&self.token);
         }
+    }
+
+    #[tokio::test]
+    async fn missing_pod_or_log_retries_the_reservation_without_losing_new_events() {
+        for missing_pod in [true, false] {
+            let fixture = Fixture::completed_job().await;
+            {
+                let mut fake = fixture.state.lock().unwrap();
+                fake.missing_pod = missing_pod;
+                if !missing_pod {
+                    fake.log_error = Some(StatusCode::NOT_FOUND);
+                }
+            }
+            fixture.app().coordinator.deliver("later").await.unwrap();
+            // Recreate the coordinator between checks to exercise durable recovery.
+            for t in [100, 105, 115, 129] {
+                fixture.app().coordinator.step(Timestamp(t)).await.unwrap();
+                assert!(fixture.state.lock().unwrap().job.is_some());
+            }
+            let coordinator = fixture.app().coordinator;
+            coordinator.step(Timestamp(130)).await.unwrap();
+            coordinator.step(Timestamp(189)).await.unwrap();
+            {
+                let mut fake = fixture.state.lock().unwrap();
+                assert!(fake.job.is_none());
+                assert_eq!(fake.work.running, Some(Sequence(1)));
+                assert_eq!(fake.work.completed, Sequence(0));
+                fake.missing_pod = false;
+                fake.log_error = None;
+            }
+            coordinator.step(Timestamp(190)).await.unwrap();
+            fixture.mark_complete();
+            for t in 191..=193 {
+                coordinator.step(Timestamp(t)).await.unwrap();
+            }
+            let fake = fixture.state.lock().unwrap();
+            assert_eq!(fake.work.completed, Sequence(1));
+            assert_eq!(fake.work.running, Some(Sequence(2)));
+        }
+    }
+
+    #[tokio::test]
+    async fn transient_log_failure_keeps_the_original_job() {
+        let fixture = Fixture::completed_job().await;
+        let coordinator = fixture.app().coordinator;
+        fixture.state.lock().unwrap().log_error = Some(StatusCode::SERVICE_UNAVAILABLE);
+        assert!(coordinator.step(Timestamp(100)).await.is_err());
+        fixture.state.lock().unwrap().log_error = Some(StatusCode::NOT_FOUND);
+        coordinator.step(Timestamp(105)).await.unwrap();
+        fixture.state.lock().unwrap().log_error = None;
+        coordinator.step(Timestamp(120)).await.unwrap();
+        let fake = fixture.state.lock().unwrap();
+        assert!(fake.job.is_some());
+        assert_eq!(fake.work.completed, Sequence(1));
     }
 
     #[tokio::test]
@@ -411,12 +457,8 @@ mod tests {
         let restarted = fixture.app();
         restarted.step().await.unwrap(); // start the reserved job after restart
         restarted.coordinator.deliver("during-job").await.unwrap();
-        {
-            let mut fake = fixture.state.lock().unwrap();
-            fake.job.as_mut().unwrap()["status"] =
-                json!({"conditions":[{"type":"Complete","status":"True"}]});
-            fake.log = "{\"event\":\"error\"}".into();
-        }
+        fixture.mark_complete();
+        fixture.state.lock().unwrap().log = "{\"event\":\"error\"}".into();
         restarted.step().await.unwrap();
         {
             let mut fake = fixture.state.lock().unwrap();
@@ -432,8 +474,7 @@ mod tests {
         drop(restarted);
         let recovered = fixture.app();
         recovered.step().await.unwrap();
-        fixture.state.lock().unwrap().job.as_mut().unwrap()["status"] =
-            json!({"conditions":[{"type":"Complete","status":"True"}]});
+        fixture.mark_complete();
         recovered.step().await.unwrap();
         let fake = fixture.state.lock().unwrap();
         assert_eq!(

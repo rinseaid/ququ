@@ -1,5 +1,5 @@
 use crate::AnyError;
-use ququ_coordinator::{successful_tick, Decision, Job, Sequence, Timestamp, Work};
+use ququ_coordinator::{Decision, Job, PassOutcome, Sequence, Timestamp, Work};
 use std::future::Future;
 
 /// Operations needed by the train scheduler; the backing store owns persistence and job details.
@@ -19,7 +19,7 @@ pub(crate) trait Backend: Send + Sync {
     fn job_log(
         &self,
         job: &Self::JobHandle,
-    ) -> impl Future<Output = Result<String, AnyError>> + Send;
+    ) -> impl Future<Output = Result<Option<String>, AnyError>> + Send;
 }
 
 pub(crate) struct Coordinator<B> {
@@ -30,15 +30,6 @@ impl<B: Backend> Coordinator<B> {
         self.backend.update(|work| work.deliver(id)).await?;
         Ok(())
     }
-    async fn retry_job(&self, job: &B::JobHandle, now: Timestamp) -> Result<(), AnyError> {
-        self.backend
-            .update(|work| {
-                work.defer_retry(now);
-                true
-            })
-            .await?;
-        self.backend.delete_job(job).await
-    }
     pub(crate) async fn step(&self, now: Timestamp) -> Result<(), AnyError> {
         let work = self.backend.update(|w| w.schedule_if_due(now)).await?;
         let (job, object) = self.backend.job().await?;
@@ -47,24 +38,28 @@ impl<B: Backend> Coordinator<B> {
                 return Ok(());
             }
         }
-        match work.decision(job) {
-            Decision::RetryFailed => {
-                eprintln!("QuQu job failed; retrying the reserved pass in 60 seconds");
-                self.retry_job(object.as_ref().ok_or("job missing")?, now)
-                    .await?;
-            }
+        let handle = || object.as_ref().ok_or("job missing");
+        match work.decision(job, now) {
             Decision::Wait => (),
             Decision::Reserve => {
                 self.backend.update(|w| w.reserve()).await?;
             }
-            Decision::Start(seq) if now >= work.next_retry => self.backend.start_job(seq).await?,
-            Decision::Start(_) => (),
+            Decision::Start(seq) => self.backend.start_job(seq).await?,
             Decision::Finish(seq) => {
-                self.finish_job(seq, object.as_ref().ok_or("job missing")?, now)
-                    .await?;
+                let object = handle()?;
+                let outcome = if job == Job::Failed {
+                    PassOutcome::Failed
+                } else {
+                    PassOutcome::from_log(self.backend.job_log(object).await?.as_deref())
+                };
+                let updated = self.backend.update(|w| w.record(seq, outcome, now)).await?;
+                if updated.retry_scheduled(seq) {
+                    eprintln!("QuQu pass {seq} reported {outcome:?}, retrying in 60 seconds");
+                    self.backend.delete_job(object).await?;
+                }
             }
             Decision::RemoveCompletedJob => {
-                let object = object.as_ref().ok_or("job missing")?;
+                let object = handle()?;
                 if B::job_sequence(object)? > work.completed {
                     return Err("unreserved job found; refusing deletion".into());
                 }
@@ -93,23 +88,6 @@ impl<B: Backend> Coordinator<B> {
                 Err("job sequence exceeds reserved work; refusing to proceed".into())
             }
         }
-    }
-
-    async fn finish_job(
-        &self,
-        sequence: Sequence,
-        object: &B::JobHandle,
-        now: Timestamp,
-    ) -> Result<(), AnyError> {
-        let log = self.backend.job_log(object).await?;
-        let Some(result) = successful_tick(&log) else {
-            eprintln!("QuQu job did not report a successful final tick; retrying in 60 seconds");
-            return self.retry_job(object, now).await;
-        };
-        self.backend
-            .update(|work| work.finish(sequence, &result, now))
-            .await?;
-        Ok(())
     }
 }
 
@@ -164,8 +142,8 @@ mod tests {
             self.0.lock().unwrap().job = None;
             Ok(())
         }
-        async fn job_log(&self, job: &Self::JobHandle) -> Result<String, AnyError> {
-            Ok(job.log.clone())
+        async fn job_log(&self, job: &Self::JobHandle) -> Result<Option<String>, AnyError> {
+            Ok(Some(job.log.clone()))
         }
     }
 
