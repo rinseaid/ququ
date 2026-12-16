@@ -5,8 +5,12 @@ use axum::{
     routing::post,
     Router,
 };
-use ququ_coordinator::{decide, successful_tick, valid_event, Decision, Job, Work};
-use serde_json::{json, Value};
+use ququ_coordinator::valid_event;
+use serde_json::Value;
+mod coordinator;
+mod kubernetes;
+use coordinator::Coordinator;
+use kubernetes::Kubernetes;
 use std::{
     env,
     error::Error,
@@ -16,249 +20,13 @@ use std::{
 
 type AnyError = Box<dyn Error + Send + Sync>;
 struct App {
-    http: reqwest::Client,
-    base: String,
-    namespace: String,
-    job_name: String,
-    work_name: String,
+    coordinator: Coordinator<Kubernetes>,
     repository: String,
-    token_file: String,
     secret: Vec<u8>,
-    job_template: Value,
 }
 impl App {
-    fn token(&self) -> Result<String, AnyError> {
-        Ok(std::fs::read_to_string(&self.token_file)?)
-    }
-    async fn request(
-        &self,
-        method: reqwest::Method,
-        path: &str,
-        body: Option<Value>,
-    ) -> Result<reqwest::Response, AnyError> {
-        let mut request = self
-            .http
-            .request(method, format!("{}{path}", self.base))
-            .bearer_auth(self.token()?);
-        if let Some(body) = body {
-            request = request.json(&body);
-        }
-        Ok(request.send().await?)
-    }
-    async fn get(&self, path: &str) -> Result<Option<Value>, AnyError> {
-        let response = self.request(reqwest::Method::GET, path, None).await?;
-        if response.status() == StatusCode::NOT_FOUND {
-            return Ok(None);
-        }
-        Ok(Some(response.error_for_status()?.json().await?))
-    }
-    fn work_path(&self) -> String {
-        format!(
-            "/api/v1/namespaces/{}/configmaps/{}",
-            self.namespace, self.work_name
-        )
-    }
-    async fn work(&self) -> Result<(Value, Work), AnyError> {
-        let cm = self
-            .get(&self.work_path())
-            .await?
-            .ok_or("work ConfigMap missing")?;
-        let raw = cm
-            .pointer("/data/work.json")
-            .and_then(Value::as_str)
-            .ok_or("work state missing")?;
-        let work: Work = serde_json::from_str(raw)?;
-        work.validate().map_err(|e| -> AnyError { e.into() })?;
-        Ok((cm, work))
-    }
-    // Versioned replace gives event delivery and the coordinator the same atomic update boundary.
-    async fn update<F>(&self, mut edit: F) -> Result<Work, AnyError>
-    where
-        F: FnMut(&mut Work) -> bool,
-    {
-        for _ in 0..12 {
-            let (mut cm, mut work) = self.work().await?;
-            if !edit(&mut work) {
-                return Ok(work);
-            }
-            work.validate().map_err(|e| -> AnyError { e.into() })?;
-            cm.pointer("/metadata/resourceVersion")
-                .and_then(Value::as_str)
-                .ok_or("resource version missing")?;
-            cm["data"]["work.json"] = json!(serde_json::to_string(&work)?);
-            if let Some(metadata) = cm.get_mut("metadata").and_then(Value::as_object_mut) {
-                metadata.remove("managedFields");
-            }
-            let response = self
-                .request(reqwest::Method::PUT, &self.work_path(), Some(cm))
-                .await?;
-            if response.status() == StatusCode::CONFLICT {
-                continue;
-            }
-            response.error_for_status()?;
-            return Ok(work);
-        }
-        Err("too many work ConfigMap conflicts".into())
-    }
-    fn job_path(&self) -> String {
-        format!(
-            "/apis/batch/v1/namespaces/{}/jobs/{}",
-            self.namespace, self.job_name
-        )
-    }
-    async fn job(&self) -> Result<(Job, Option<Value>), AnyError> {
-        let Some(value) = self.get(&self.job_path()).await? else {
-            return Ok((Job::Missing, None));
-        };
-        let status = if !value
-            .pointer("/metadata/deletionTimestamp")
-            .unwrap_or(&Value::Null)
-            .is_null()
-        {
-            Job::Deleting
-        } else if value
-            .pointer("/status/conditions")
-            .and_then(Value::as_array)
-            .is_some_and(|c| {
-                c.iter()
-                    .any(|x| x["type"] == "Complete" && x["status"] == "True")
-            })
-        {
-            Job::Succeeded
-        } else if value
-            .pointer("/status/conditions")
-            .and_then(Value::as_array)
-            .is_some_and(|c| {
-                c.iter()
-                    .any(|x| x["type"] == "Failed" && x["status"] == "True")
-            })
-        {
-            Job::Failed
-        } else {
-            Job::Running
-        };
-        Ok((status, Some(value)))
-    }
-    fn job_sequence(job: &Value) -> Result<i64, AnyError> {
-        Ok(job
-            .pointer("/metadata/annotations/ququ-sequence")
-            .and_then(Value::as_str)
-            .ok_or("job sequence missing")?
-            .parse()?)
-    }
-    async fn delete_job(&self, job: &Value) -> Result<(), AnyError> {
-        let uid = job
-            .pointer("/metadata/uid")
-            .and_then(Value::as_str)
-            .ok_or("job uid missing")?;
-        self.request(reqwest::Method::DELETE, &self.job_path(), Some(json!({"apiVersion":"v1","kind":"DeleteOptions","propagationPolicy":"Foreground","preconditions":{"uid":uid}}))).await?.error_for_status()?;
-        Ok(())
-    }
-    async fn job_log(&self, job: &Value) -> Result<String, AnyError> {
-        let uid = job
-            .pointer("/metadata/uid")
-            .and_then(Value::as_str)
-            .ok_or("job uid missing")?;
-        let path = format!(
-            "/api/v1/namespaces/{}/pods?labelSelector=job-name%3D{}",
-            self.namespace, self.job_name
-        );
-        let pods = self.get(&path).await?.ok_or("pods unavailable")?;
-        let matches: Vec<_> = pods["items"]
-            .as_array()
-            .ok_or("missing pod list")?
-            .iter()
-            .filter(|p| {
-                p.pointer("/metadata/ownerReferences")
-                    .and_then(Value::as_array)
-                    .is_some_and(|refs| refs.iter().any(|r| r["uid"] == uid))
-            })
-            .collect();
-        if matches.len() != 1 {
-            return Err("job does not have exactly one pod".into());
-        }
-        let pod = matches[0]
-            .pointer("/metadata/name")
-            .and_then(Value::as_str)
-            .ok_or("pod name missing")?;
-        let path = format!(
-            "/api/v1/namespaces/{}/pods/{pod}/log?container=controller",
-            self.namespace
-        );
-        Ok(self
-            .request(reqwest::Method::GET, &path, None)
-            .await?
-            .error_for_status()?
-            .text()
-            .await?)
-    }
-    async fn retry_job(&self, job: &Value, now: u64) -> Result<(), AnyError> {
-        self.update(|work| {
-            work.defer_retry(now);
-            true
-        })
-        .await?;
-        self.delete_job(job).await
-    }
     async fn step(&self) -> Result<(), AnyError> {
-        let now = now()?;
-        let work = self.update(|w| w.schedule_if_due(now)).await?;
-        let (job, object) = self.job().await?;
-        if let (Some(seq), Some(object)) = (work.running, object.as_ref()) {
-            let job_seq = Self::job_sequence(object)?;
-            if job_seq < seq {
-                // A stale coordinator may have created a previous pass after this
-                // reservation. Wait for it to finish, then remove it without
-                // acknowledging the current pass.
-                if matches!(job, Job::Succeeded | Job::Failed) {
-                    self.delete_job(object).await?;
-                }
-                return Ok(());
-            }
-            if job_seq > seq {
-                return Err("job sequence exceeds reserved work; refusing to proceed".into());
-            }
-        }
-        match decide(work.requested, work.completed, work.running, job) {
-            Decision::RetryFailed => {
-                eprintln!("QuQu job failed; retrying the reserved pass in 60 seconds");
-                self.retry_job(object.as_ref().ok_or("job missing")?, now)
-                    .await?;
-            }
-            Decision::Wait => (),
-            Decision::Reserve => {
-                self.update(|w| w.reserve()).await?;
-            }
-            Decision::Start(seq) if now >= work.next_retry => {
-                let mut template = self.job_template.clone();
-                template["metadata"]["annotations"]["ququ-sequence"] = json!(seq.to_string());
-                let path = format!("/apis/batch/v1/namespaces/{}/jobs", self.namespace);
-                self.request(reqwest::Method::POST, &path, Some(template))
-                    .await?
-                    .error_for_status()?;
-            }
-            Decision::Start(_) => (),
-            Decision::Finish(seq) => {
-                let object = object.as_ref().ok_or("job missing")?;
-                let log = self.job_log(object).await?;
-                let Some(result) = successful_tick(&log) else {
-                    eprintln!(
-                        "QuQu job did not report a successful final tick; retrying in 60 seconds"
-                    );
-                    self.retry_job(object, now).await?;
-                    return Ok(());
-                };
-                self.update(|w| w.finish(seq, &result, now)).await?;
-            }
-            Decision::RemoveCompletedJob => {
-                let object = object.as_ref().ok_or("job missing")?;
-                if Self::job_sequence(object)? > work.completed {
-                    return Err("unreserved job found; refusing deletion".into());
-                }
-                self.delete_job(object).await?;
-            }
-        }
-        Ok(())
+        self.coordinator.step(now()?).await
     }
 }
 fn now() -> Result<u64, AnyError> {
@@ -276,8 +44,8 @@ async fn webhook(State(app): State<Arc<App>>, headers: HeaderMap, body: Bytes) -
     else {
         return StatusCode::BAD_REQUEST;
     };
-    match app.update(|w| w.deliver(delivery)).await {
-        Ok(_) => StatusCode::ACCEPTED,
+    match app.coordinator.deliver(delivery).await {
+        Ok(()) => StatusCode::ACCEPTED,
         Err(e) => {
             eprintln!("unable to persist event: {e}");
             StatusCode::SERVICE_UNAVAILABLE
@@ -310,18 +78,21 @@ async fn main() -> Result<(), AnyError> {
     {
         return Err("job template identity mismatch".into());
     }
-    let app = Arc::new(App {
+    let kube = Kubernetes {
         http,
         base: "https://kubernetes.default.svc".into(),
         namespace,
         job_name,
         work_name: env::var("QUQU_WORK_NAME")?,
-        repository: env::var("QUQU_REPOSITORY")?,
         token_file: "/var/run/secrets/kubernetes.io/serviceaccount/token".into(),
-        secret,
         job_template,
+    };
+    kube.work().await?; // Missing, corrupt or incompatible state must fail closed.
+    let app = Arc::new(App {
+        coordinator: Coordinator { backend: kube },
+        repository: env::var("QUQU_REPOSITORY")?,
+        secret,
     });
-    app.work().await?; // Missing, corrupt or incompatible state must fail closed.
     let worker = app.clone();
     tokio::spawn(async move {
         let mut interval = tokio::time::interval(Duration::from_secs(5));
@@ -345,13 +116,36 @@ async fn main() -> Result<(), AnyError> {
 mod tests {
     use super::*;
     use axum::{extract::Request, response::IntoResponse, routing::any};
-    use std::sync::Mutex;
+    use ququ_coordinator::Work;
+    use serde_json::json;
+    use std::sync::{
+        atomic::{AtomicUsize, Ordering},
+        Mutex,
+    };
 
     struct Fake {
         work: Work,
         version: u64,
         job: Option<Value>,
         conflict: bool,
+        conflicts_left: usize,
+        unavailable: bool,
+        corrupt: bool,
+        log: String,
+    }
+    impl Default for Fake {
+        fn default() -> Self {
+            Self {
+                work: Work::default(),
+                version: 1,
+                job: None,
+                conflict: false,
+                conflicts_left: 0,
+                unavailable: false,
+                corrupt: false,
+                log: "{\"event\":\"tick\",\"result\":\"idle\"}".into(),
+            }
+        }
     }
     async fn fake(State(fake): State<Arc<Mutex<Fake>>>, request: Request) -> impl IntoResponse {
         let method = request.method().clone();
@@ -362,9 +156,23 @@ mod tests {
         let mut fake = fake.lock().unwrap();
         if path.ends_with("/configmaps/work") {
             if method == reqwest::Method::GET {
+                if fake.unavailable {
+                    return (StatusCode::SERVICE_UNAVAILABLE, "{}".into());
+                }
+                if fake.corrupt {
+                    return (
+                        StatusCode::OK,
+                        json!({"metadata":{"resourceVersion":"1"},"data":{"work.json":"not-json"}})
+                            .to_string(),
+                    );
+                }
                 return (StatusCode::OK, json!({"apiVersion":"v1","kind":"ConfigMap","metadata":{"name":"work","namespace":"test","resourceVersion":fake.version.to_string(),"labels":{"owner":"test"}},"data":{"work.json":serde_json::to_string(&fake.work).unwrap(),"note":"keep me"}}).to_string());
             }
             let data: Value = serde_json::from_slice(&body).unwrap();
+            if fake.conflicts_left > 0 {
+                fake.conflicts_left -= 1;
+                return (StatusCode::CONFLICT, "{}".into());
+            }
             if fake.conflict {
                 fake.conflict = false;
                 fake.work.deliver("concurrent-event");
@@ -392,10 +200,7 @@ mod tests {
             return (StatusCode::OK,json!({"items":[{"metadata":{"name":"worker","ownerReferences":[{"uid":"test-uid"}]}}]}).to_string());
         }
         if path.ends_with("/pods/worker/log") {
-            return (
-                StatusCode::OK,
-                "{\"event\":\"tick\",\"result\":\"idle\"}".into(),
-            );
+            return (StatusCode::OK, fake.log.clone());
         }
         if path.ends_with("/jobs") && method == reqwest::Method::POST {
             assert!(fake.job.is_none(), "overlapping job creation");
@@ -425,6 +230,7 @@ mod tests {
             version: 1,
             job: None,
             conflict: true,
+            ..Fake::default()
         }));
         let router = Router::new().fallback(any(fake)).with_state(state.clone());
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -434,21 +240,25 @@ mod tests {
             std::env::temp_dir().join(format!("ququ-coordinator-test-{}", std::process::id()));
         std::fs::write(&token, "test").unwrap();
         let app = App {
-            http: reqwest::Client::new(),
-            base: format!("http://{address}"),
-            namespace: "test".into(),
-            job_name: "pass".into(),
-            work_name: "work".into(),
+            coordinator: Coordinator {
+                backend: Kubernetes {
+                    http: reqwest::Client::new(),
+                    base: format!("http://{address}"),
+                    namespace: "test".into(),
+                    job_name: "pass".into(),
+                    work_name: "work".into(),
+                    token_file: token.to_string_lossy().into_owned(),
+                    job_template: json!({"metadata":{"name":"pass","namespace":"test","annotations":{}}}),
+                },
+            },
             repository: "owner/repo".into(),
-            token_file: token.to_string_lossy().into_owned(),
             secret: vec![1; 32],
-            job_template: json!({"metadata":{"name":"pass","namespace":"test","annotations":{}}}),
         };
         app.step().await.unwrap();
         assert_eq!(state.lock().unwrap().work.running, Some(2));
         app.step().await.unwrap();
         assert!(state.lock().unwrap().job.is_some());
-        app.update(|work| work.deliver("during-job")).await.unwrap();
+        app.coordinator.deliver("during-job").await.unwrap();
         app.step().await.unwrap();
         assert_eq!(state.lock().unwrap().work.completed, 0);
         state.lock().unwrap().job.as_mut().unwrap()["status"] =
@@ -477,5 +287,156 @@ mod tests {
         assert!(state.lock().unwrap().job.is_none());
         server.abort();
         std::fs::remove_file(token).unwrap();
+    }
+
+    struct Fixture {
+        state: Arc<Mutex<Fake>>,
+        address: std::net::SocketAddr,
+        token: std::path::PathBuf,
+        server: tokio::task::JoinHandle<()>,
+    }
+    impl Fixture {
+        async fn start() -> Self {
+            static NEXT_ID: AtomicUsize = AtomicUsize::new(0);
+            let state = Arc::new(Mutex::new(Fake::default()));
+            let router = Router::new().fallback(any(fake)).with_state(state.clone());
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let address = listener.local_addr().unwrap();
+            let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+            let token = std::env::temp_dir().join(format!(
+                "ququ-coordinator-test-{}-{}",
+                std::process::id(),
+                NEXT_ID.fetch_add(1, Ordering::Relaxed)
+            ));
+            std::fs::write(&token, "test").unwrap();
+            Self {
+                state,
+                address,
+                token,
+                server,
+            }
+        }
+        fn app(&self) -> App {
+            App {
+                coordinator: Coordinator {
+                    backend: Kubernetes {
+                        http: reqwest::Client::new(),
+                        base: format!("http://{}", self.address),
+                        namespace: "test".into(),
+                        job_name: "pass".into(),
+                        work_name: "work".into(),
+                        token_file: self.token.to_string_lossy().into_owned(),
+                        job_template: json!({"metadata":{"name":"pass","namespace":"test","annotations":{}}}),
+                    },
+                },
+                repository: "owner/repo".into(),
+                secret: vec![1; 32],
+            }
+        }
+    }
+    impl Drop for Fixture {
+        fn drop(&mut self) {
+            self.server.abort();
+            let _ = std::fs::remove_file(&self.token);
+        }
+    }
+
+    #[tokio::test]
+    async fn unavailable_or_corrupt_work_state_never_starts_a_job() {
+        let fixture = Fixture::start().await;
+        let app = fixture.app();
+        fixture.state.lock().unwrap().unavailable = true;
+        assert!(app.step().await.is_err());
+        assert!(fixture.state.lock().unwrap().job.is_none());
+        fixture.state.lock().unwrap().unavailable = false;
+        fixture.state.lock().unwrap().corrupt = true;
+        assert!(app.step().await.is_err());
+        assert!(fixture.state.lock().unwrap().job.is_none());
+    }
+
+    #[tokio::test]
+    async fn webhook_is_idempotent_and_fails_closed_on_conflicts() {
+        use hmac::{Hmac, Mac};
+        use sha2::Sha256;
+        let fixture = Fixture::start().await;
+        let app = Arc::new(fixture.app());
+        let body = Bytes::from_static(br#"{"repository":{"full_name":"owner/repo"}}"#);
+        let mut headers = HeaderMap::new();
+        headers.insert("x-forgejo-event", "push".parse().unwrap());
+        headers.insert("x-forgejo-delivery", "delivery-1".parse().unwrap());
+        assert_eq!(
+            webhook(State(app.clone()), headers.clone(), body.clone()).await,
+            StatusCode::UNAUTHORIZED
+        );
+        let mut mac = Hmac::<Sha256>::new_from_slice(&app.secret).unwrap();
+        mac.update(&body);
+        headers.insert(
+            "x-forgejo-signature",
+            hex::encode(mac.finalize().into_bytes()).parse().unwrap(),
+        );
+        assert_eq!(
+            webhook(State(app.clone()), headers.clone(), body.clone()).await,
+            StatusCode::ACCEPTED
+        );
+        assert_eq!(
+            webhook(State(app.clone()), headers.clone(), body.clone()).await,
+            StatusCode::ACCEPTED
+        );
+        assert_eq!(fixture.state.lock().unwrap().work.requested, 2);
+        headers.insert("x-forgejo-delivery", "delivery-2".parse().unwrap());
+        fixture.state.lock().unwrap().conflicts_left = 12;
+        assert_eq!(
+            webhook(State(app), headers, body).await,
+            StatusCode::SERVICE_UNAVAILABLE
+        );
+        assert_eq!(fixture.state.lock().unwrap().work.requested, 2);
+        assert!(!fixture
+            .state
+            .lock()
+            .unwrap()
+            .work
+            .deliveries
+            .iter()
+            .any(|id| id == "delivery-2"));
+    }
+
+    #[tokio::test]
+    async fn restart_and_unsuccessful_tick_keep_reserved_work_until_success() {
+        let fixture = Fixture::start().await;
+        let first = fixture.app();
+        first.step().await.unwrap(); // reserve before job creation
+        drop(first);
+        let restarted = fixture.app();
+        restarted.step().await.unwrap(); // start the reserved job after restart
+        restarted.coordinator.deliver("during-job").await.unwrap();
+        {
+            let mut fake = fixture.state.lock().unwrap();
+            fake.job.as_mut().unwrap()["status"] =
+                json!({"conditions":[{"type":"Complete","status":"True"}]});
+            fake.log = "{\"event\":\"error\"}".into();
+        }
+        restarted.step().await.unwrap();
+        {
+            let mut fake = fixture.state.lock().unwrap();
+            assert!(fake.job.is_none());
+            assert_eq!(
+                (fake.work.requested, fake.work.completed, fake.work.running),
+                (2, 0, Some(1))
+            );
+            assert!(fake.work.next_retry > now().unwrap());
+            fake.work.next_retry = 0; // simulate the retry delay elapsing
+            fake.log = "{\"event\":\"tick\",\"result\":\"idle\"}".into();
+        }
+        drop(restarted);
+        let recovered = fixture.app();
+        recovered.step().await.unwrap();
+        fixture.state.lock().unwrap().job.as_mut().unwrap()["status"] =
+            json!({"conditions":[{"type":"Complete","status":"True"}]});
+        recovered.step().await.unwrap();
+        let fake = fixture.state.lock().unwrap();
+        assert_eq!(
+            (fake.work.requested, fake.work.completed, fake.work.running),
+            (2, 1, None)
+        );
     }
 }

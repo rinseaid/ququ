@@ -47,6 +47,11 @@ and configure QuQu's target branch, bot, access token and forge settings for
 your deployment. The example explicitly assumes Forgejo automatically
 recognizes manual merges; verify that setting before using it.
 
+The scheduler uses a backend interface for durable work and Job operations;
+the Kubernetes adapter implements it with ConfigMap and Job API calls. This
+keeps scheduling decisions testable independently of Kubernetes. The current
+binary provides only the Kubernetes adapter.
+
 Run one coordinator replica with a non-overlapping rollout. Its service account
 needs `get` and `update` on the named work ConfigMap, `get`, `create` and
 `delete` on Jobs, `list` on pods and `get` on pod logs in the Job namespace.

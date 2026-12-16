@@ -26,6 +26,32 @@ struct RefreshState {
     last: RefCell<Option<Snapshot>>,
 }
 
+#[derive(Clone)]
+struct Repository {
+    owner: String,
+    name: String,
+}
+impl Repository {
+    fn status_path(&self) -> String {
+        format!("/uiququ/api/{}/{}", self.owner, self.name)
+    }
+    fn events_url(&self, protocol: &str, host: &str) -> String {
+        let scheme = if protocol == "https:" { "wss" } else { "ws" };
+        format!("{scheme}://{host}{}/events", self.status_path())
+    }
+    fn pull_path(&self, number: u64) -> String {
+        format!("/{}/{}/pulls/{number}", self.owner, self.name)
+    }
+}
+
+#[derive(Clone)]
+struct PanelContext {
+    panel: Element,
+    repository: Repository,
+    pull_request: Option<u64>,
+    refresh: Rc<RefreshState>,
+}
+
 struct RefreshGuard(Rc<RefreshState>);
 impl Drop for RefreshGuard {
     fn drop(&mut self) {
@@ -46,11 +72,7 @@ impl Drop for LiveSocket {
 
 fn connect_live(
     live: &Rc<RefCell<Option<LiveSocket>>>,
-    panel: Element,
-    owner: String,
-    repo: String,
-    pr: Option<u64>,
-    state: Rc<RefreshState>,
+    context: PanelContext,
 ) -> Result<(), JsValue> {
     if live
         .borrow()
@@ -61,26 +83,13 @@ fn connect_live(
     }
     live.borrow_mut().take();
     let location = web_sys::window().ok_or("window unavailable")?.location();
-    let scheme = if location.protocol()? == "https:" {
-        "wss"
-    } else {
-        "ws"
-    };
-    let url = format!(
-        "{scheme}://{}/uiququ/api/{owner}/{repo}/events",
-        location.host()?
-    );
+    let url = context
+        .repository
+        .events_url(&location.protocol()?, &location.host()?);
     let socket = WebSocket::new(&url)?;
     let handler = Closure::<dyn FnMut(MessageEvent)>::new(move |event: MessageEvent| {
         if event.data().as_string().as_deref() == Some("changed") {
-            request_refresh(
-                panel.clone(),
-                owner.clone(),
-                repo.clone(),
-                pr,
-                state.clone(),
-                false,
-            );
+            request_refresh(context.clone(), false);
         }
     });
     socket.set_onmessage(Some(handler.as_ref().unchecked_ref()));
@@ -131,9 +140,9 @@ async fn load_title(link: Element, url: String, number: u64) -> Result<(), JsVal
     Ok(())
 }
 
-async fn fetch_snapshot(owner: &str, repo: &str) -> Result<Vec<Item>, JsValue> {
+async fn fetch_snapshot(repository: &Repository) -> Result<Vec<Item>, JsValue> {
     let window = web_sys::window().ok_or("window unavailable")?;
-    let url = format!("/uiququ/api/{owner}/{repo}");
+    let url = repository.status_path();
     let response: Response = JsFuture::from(window.fetch_with_str(&url))
         .await?
         .dyn_into()?;
@@ -150,8 +159,7 @@ async fn fetch_snapshot(owner: &str, repo: &str) -> Result<Vec<Item>, JsValue> {
 fn render_snapshot(
     document: &Document,
     body: &Element,
-    owner: &str,
-    repo: &str,
+    repository: &Repository,
     pr: Option<u64>,
     snapshot: &Snapshot,
 ) -> Result<(), JsValue> {
@@ -192,7 +200,7 @@ fn render_snapshot(
                 dot.set_attribute("aria-hidden", "true")?;
                 row.append_child(&dot)?;
                 let link = node(document, "a", &format!("#{}", item.pull_request))?;
-                let url = format!("/{owner}/{repo}/pulls/{}", item.pull_request);
+                let url = repository.pull_path(item.pull_request);
                 link.set_attribute("href", &url)?;
                 row.append_child(&link)?;
                 let status = match item.position {
@@ -216,56 +224,49 @@ fn render_snapshot(
     Ok(())
 }
 
-async fn refresh(
-    panel: Element,
-    owner: String,
-    repo: String,
-    pr: Option<u64>,
-    state: Rc<RefreshState>,
-    force: bool,
-) -> Result<(), JsValue> {
+async fn refresh(context: PanelContext, force: bool) -> Result<(), JsValue> {
     let document = web_sys::window()
         .ok_or("window unavailable")?
         .document()
         .ok_or("document unavailable")?;
-    let body = panel
+    let body = context
+        .panel
         .query_selector(".uiququ-body")?
         .ok_or("panel unavailable")?;
-    if state.last.borrow().is_none() {
+    if context.refresh.last.borrow().is_none() {
         body.set_text_content(Some("Loading merge train…"));
     }
-    let snapshot = match fetch_snapshot(&owner, &repo).await {
+    let snapshot = match fetch_snapshot(&context.repository).await {
         Ok(items) => Snapshot::Available(items),
         Err(_) => Snapshot::Unavailable,
     };
-    if !force && state.last.borrow().as_ref() == Some(&snapshot) {
+    if !force && context.refresh.last.borrow().as_ref() == Some(&snapshot) {
         return Ok(());
     }
-    render_snapshot(&document, &body, &owner, &repo, pr, &snapshot)?;
-    *state.last.borrow_mut() = Some(snapshot);
+    render_snapshot(
+        &document,
+        &body,
+        &context.repository,
+        context.pull_request,
+        &snapshot,
+    )?;
+    *context.refresh.last.borrow_mut() = Some(snapshot);
     Ok(())
 }
 
-fn request_refresh(
-    panel: Element,
-    owner: String,
-    repo: String,
-    pr: Option<u64>,
-    state: Rc<RefreshState>,
-    force: bool,
-) {
-    if state.busy.replace(true) {
+fn request_refresh(context: PanelContext, force: bool) {
+    if context.refresh.busy.replace(true) {
         return;
     }
     spawn_local(async move {
-        let _guard = RefreshGuard(state.clone());
-        let _ = refresh(panel, owner, repo, pr, state, force).await;
+        let _guard = RefreshGuard(context.refresh.clone());
+        let _ = refresh(context, force).await;
     });
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{status_details, RefreshGuard, RefreshState};
+    use super::{status_details, RefreshGuard, RefreshState, Repository};
     use std::rc::Rc;
     #[test]
     fn processing_states_are_animated_and_other_states_are_distinct() {
@@ -284,6 +285,24 @@ mod tests {
             assert!(state.busy.get());
         }
         assert!(!state.busy.get());
+    }
+
+    #[test]
+    fn repository_paths_keep_owner_repo_and_pull_request_together() {
+        let repository = Repository {
+            owner: "owner".into(),
+            name: "project".into(),
+        };
+        assert_eq!(repository.status_path(), "/uiququ/api/owner/project");
+        assert_eq!(
+            repository.events_url("https:", "forge.example"),
+            "wss://forge.example/uiququ/api/owner/project/events"
+        );
+        assert_eq!(
+            repository.events_url("http:", "localhost:3000"),
+            "ws://localhost:3000/uiququ/api/owner/project/events"
+        );
+        assert_eq!(repository.pull_path(42), "/owner/project/pulls/42");
     }
 }
 
@@ -317,21 +336,20 @@ pub fn start() -> Result<(), JsValue> {
     let button = panel
         .query_selector("button")?
         .ok_or("missing refresh button")?;
-    let state = Rc::new(RefreshState::default());
+    let context = PanelContext {
+        panel,
+        repository: Repository { owner, name: repo },
+        pull_request: pr,
+        refresh: Rc::new(RefreshState::default()),
+    };
     let live: Rc<RefCell<Option<LiveSocket>>> = Rc::new(RefCell::new(None));
-    let p = panel.clone();
-    let o = owner.clone();
-    let r = repo.clone();
-    let s = state.clone();
+    let button_context = context.clone();
     let handler = Closure::<dyn FnMut()>::new(move || {
-        request_refresh(p.clone(), o.clone(), r.clone(), pr, s.clone(), true);
+        request_refresh(button_context.clone(), true);
     });
     button.add_event_listener_with_callback("click", handler.as_ref().unchecked_ref())?;
     handler.forget();
-    let p = panel.clone();
-    let o = owner.clone();
-    let r = repo.clone();
-    let s = state.clone();
+    let timer_context = context.clone();
     let timer_document = document.clone();
     let timer_live = live.clone();
     let timer = Closure::<dyn FnMut()>::new(move || {
@@ -341,8 +359,8 @@ pub fn start() -> Result<(), JsValue> {
                 .as_ref()
                 .is_some_and(|s| s.socket.ready_state() == WebSocket::OPEN);
             if !connected {
-                let _ = connect_live(&timer_live, p.clone(), o.clone(), r.clone(), pr, s.clone());
-                request_refresh(p.clone(), o.clone(), r.clone(), pr, s.clone(), false);
+                let _ = connect_live(&timer_live, timer_context.clone());
+                request_refresh(timer_context.clone(), false);
             }
         }
     });
@@ -353,23 +371,13 @@ pub fn start() -> Result<(), JsValue> {
             30_000,
         )?;
     timer.forget();
-    let p = panel.clone();
-    let o = owner.clone();
-    let r = repo.clone();
-    let s = state.clone();
+    let visible_context = context.clone();
     let visible_document = document.clone();
     let visible_live = live.clone();
     let visibility = Closure::<dyn FnMut()>::new(move || {
         if !visible_document.hidden() {
-            let _ = connect_live(
-                &visible_live,
-                p.clone(),
-                o.clone(),
-                r.clone(),
-                pr,
-                s.clone(),
-            );
-            request_refresh(p.clone(), o.clone(), r.clone(), pr, s.clone(), false);
+            let _ = connect_live(&visible_live, visible_context.clone());
+            request_refresh(visible_context.clone(), false);
         } else {
             visible_live.borrow_mut().take();
         }
@@ -380,15 +388,8 @@ pub fn start() -> Result<(), JsValue> {
     )?;
     visibility.forget();
     if !document.hidden() {
-        let _ = connect_live(
-            &live,
-            panel.clone(),
-            owner.clone(),
-            repo.clone(),
-            pr,
-            state.clone(),
-        );
-        request_refresh(panel, owner, repo, pr, state, false);
+        let _ = connect_live(&live, context.clone());
+        request_refresh(context, false);
     }
     Ok(())
 }
