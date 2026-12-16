@@ -2,7 +2,9 @@
 //!
 //! The train lands by pushing the target, and the forge marks a request merged afterwards. A branch
 //! deleted before that leaves the request closed, not merged, so nothing deletes a branch at landing;
-//! this removes it once the merge is recorded. A branch that moved after the merge is left alone.
+//! this removes it once the merge is recorded. A branch that moved after the merge, or that an open
+//! request uses, is left alone. On Forgejo the merged commit is read from refs/pull/N/head: while the
+//! branch exists, the request's own head.sha follows the branch.
 use crate::config::{ForgeKind, Train};
 use crate::forge::Forge;
 use crate::http::Http;
@@ -61,6 +63,23 @@ pub fn sweep(train: &Train, days: i64, dry_run: bool) -> Result<(usize, usize)> 
             break;
         }
     }
+    // Branches an open request is from or into. GitLab keeps a merged request's `sha` as it was, and
+    // is left as it was here.
+    let mut in_use = std::collections::HashSet::new();
+    for page in (1..).take_while(|_| !gitlab) {
+        let (status, body) = api("GET", &format!("/pulls?state=open&limit=50&page={page}"))?;
+        let rows = body.as_array().filter(|_| status == 200);
+        let rows = rows.ok_or_else(|| other(format!("listing open requests failed: HTTP {status}")))?;
+        for pr in rows {
+            in_use.extend(pr["base"]["ref"].as_str().map(str::to_owned));
+            if pr["head"]["repo_id"] == pr["base"]["repo_id"] {
+                in_use.extend(pr["head"]["ref"].as_str().map(str::to_owned));
+            }
+        }
+        if rows.is_empty() {
+            break;
+        }
+    }
     for (number, name, sha) in merged {
         let Some(name) = name.as_str() else { continue };
         let path = if gitlab {
@@ -79,6 +98,23 @@ pub fn sweep(train: &Train, days: i64, dry_run: bool) -> Result<(usize, usize)> 
         if branch["protected"] != false || branch["default"] == true || name == cfg.target_branch {
             continue;
         }
+        if in_use.contains(name) {
+            continue;
+        }
+        let sha = if gitlab {
+            sha
+        } else {
+            let reference = format!("refs/pull/{number}/head");
+            let (status, found) = api("GET", &format!("/git/{reference}"))?;
+            let rows = found.as_array().map_or_else(|| std::slice::from_ref(&found), Vec::as_slice);
+            match rows.iter().find(|r| status == 200 && r["ref"] == reference.as_str()) {
+                Some(row) => row["object"]["sha"].clone(),
+                None => {
+                    println!("#{number} {name}: merged head unreadable, kept");
+                    continue;
+                }
+            }
+        };
         if branch["commit"]["id"] != sha {
             println!("#{number} {name}: head moved after merge, kept");
             kept += 1;

@@ -13,15 +13,29 @@ def pr(number, ref, sha, merged=True, base="main", head_repo=1, updated="2026-12
 
 
 class Fake:
-    def __init__(self, prs, branches):
-        self.prs, self.branches, self.calls = prs, branches, []
+    """As Forgejo answers: while a branch exists, a request's head.sha is that branch's tip,
+    merged or not. Only refs/pull/N/head holds the commit the request merged."""
+
+    def __init__(self, prs, branches, open_prs=()):
+        self.prs, self.branches, self.open, self.calls = prs, branches, list(open_prs), []
+        self.refs = {p["number"]: p["head"]["sha"] for p in prs}
 
     def __call__(self, method, path, query=None):
         self.calls.append((method, path, query))
         if path == "/pulls":
-            assert query["state"] == "closed" and query["sort"] == "recentupdate"
             page = int(query["page"])
-            return 200, self.prs[(page - 1) * janitor.PAGE:page * janitor.PAGE]
+            if query["state"] == "open":
+                rows = self.open
+            else:
+                assert query["state"] == "closed" and query["sort"] == "recentupdate"
+                rows = [dict(p, head=dict(p["head"], sha=self.branches.get(p["head"]["ref"], {}).get(
+                    "commit", {}).get("id", p["head"]["sha"]))) for p in self.prs]
+            return 200, rows[(page - 1) * janitor.PAGE:page * janitor.PAGE]
+        if path.startswith("/git/refs/pull/"):
+            number = int(path.split("/")[4])
+            if number not in self.refs:
+                return 404, None
+            return 200, [{"ref": f"refs/pull/{number}/head", "object": {"sha": self.refs[number]}}]
         name = path[len("/branches/"):]
         if name not in self.branches:
             return 404, None
@@ -65,6 +79,20 @@ def test_pages_until_empty():
     prs = [pr(n, f"b/{n}", str(n)) for n in range(janitor.PAGE + 3)]
     fake = Fake(prs, {f"b/{n}": branch(str(n)) for n in range(janitor.PAGE + 3)})
     assert janitor.run(fake, now=NOW) == (janitor.PAGE + 3, 0)
+
+
+def test_keeps_a_branch_an_open_request_uses():
+    fake = Fake([pr(1, "renovate/x", "aaa")], {"renovate/x": branch("aaa")},
+                open_prs=[pr(2, "renovate/x", "aaa", merged=False)])
+    assert janitor.run(fake, now=NOW) == (0, 0)
+    assert "renovate/x" in fake.branches
+
+
+def test_keeps_a_branch_whose_merged_head_is_unreadable():
+    fake = Fake([pr(1, "feat/a", "aaa")], {"feat/a": branch("aaa")})
+    fake.refs.clear()
+    assert janitor.run(fake, now=NOW) == (0, 0)
+    assert "feat/a" in fake.branches
 
 
 if __name__ == "__main__":

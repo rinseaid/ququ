@@ -8,13 +8,15 @@ deletes a branch at landing, and this job removes it once Forgejo has recorded
 the merge.
 
 A branch is deleted only when its request is merged into the target, the
-branch is in the same repository and unprotected, and its head is still the
-commit the request merged. A branch that moved after the merge is left alone.
+branch is in the same repository and unprotected, no open request uses it,
+and its tip is still the commit the request merged. That commit is read from
+refs/pull/N/head: while the branch exists, the request's own head.sha follows
+the branch, so comparing with it would never notice a move.
 
 Routes and fields are from templates/swagger/v1_json.tmpl at v15.0.12:
 GET /repos/{owner}/{repo}/pulls (state, sort, page, limit), GET and DELETE
 /repos/{owner}/{repo}/branches/{branch}, PullRequest.merged, PRBranchInfo
-(ref, sha, repo_id), Branch (protected, commit).
+(ref, repo_id), Branch (protected, commit), GET /git/refs/{ref}.
 """
 import json
 import os
@@ -61,11 +63,40 @@ def merged_prs(call, target, cutoff):
         page += 1
 
 
+def open_branches(call):
+    """Branches an open request is from or into."""
+    names, page = set(), 1
+    while True:
+        st, prs = call("GET", "/pulls", {"state": "open", "limit": str(PAGE), "page": str(page)})
+        if st != 200:
+            sys.exit(f"listing open pull requests failed: HTTP {st}")
+        if not prs:
+            return names
+        for pr in prs:
+            names.add(pr["base"]["ref"])
+            if pr["head"]["repo_id"] == pr["base"]["repo_id"]:
+                names.add(pr["head"]["ref"])
+        page += 1
+
+
+def merged_head(call, number):
+    """The commit a merged request's head was at, or None."""
+    ref = f"refs/pull/{number}/head"
+    st, found = call("GET", f"/git/{ref}")
+    if st != 200:
+        return None
+    rows = found if isinstance(found, list) else [found]
+    return next((r["object"]["sha"] for r in rows if r["ref"] == ref), None)
+
+
 def run(call, target="main", days=14, dry_run=False, now=None):
     now = time.time() if now is None else now
     cutoff = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(now - days * 86400))
     deleted = kept = 0
-    for pr in merged_prs(call, target, cutoff):
+    # Listed in full first: deleting while paging must not shift what a later page holds.
+    merged = list(merged_prs(call, target, cutoff))
+    in_use = open_branches(call)
+    for pr in merged:
         head = pr["head"]
         if head["repo_id"] != pr["base"]["repo_id"]:
             continue
@@ -78,9 +109,13 @@ def run(call, target="main", days=14, dry_run=False, now=None):
         if st != 200:
             print(f"#{pr['number']} {name}: branch lookup HTTP {st}, skipped")
             continue
-        if branch["protected"] or name == target:
+        if branch["protected"] or name == target or name in in_use:
             continue
-        if branch["commit"]["id"] != head["sha"]:
+        sha = merged_head(call, pr["number"])
+        if sha is None:
+            print(f"#{pr['number']} {name}: merged head unreadable, kept")
+            continue
+        if branch["commit"]["id"] != sha:
             print(f"#{pr['number']} {name}: head moved after merge, kept")
             kept += 1
             continue

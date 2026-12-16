@@ -331,14 +331,23 @@ def test_the_janitor_deletes_only_merged_unmoved_branches():
         return {"number": number, "merged": merged, "updated_at": "2999-01-01T00:00:00Z",
                 "base": {"ref": "main", "repo_id": 1}, "head": {"ref": ref, "sha": sha, "repo_id": 1}}
 
-    prs = [pr(1, "feat/a", "aaa"), pr(2, "feat/moved", "bbb"), pr(3, "feat/open", "ccc", merged=False)]
-    branches = {"feat/a": "aaa", "feat/moved": "zzz", "feat/open": "ccc"}
+    # As Forgejo answers: head.sha is the live branch tip; refs/pull/N/head is what was merged.
+    prs = [pr(1, "feat/a", "aaa"), pr(2, "feat/moved", "zzz"), pr(3, "feat/open", "ccc", merged=False),
+           pr(4, "feat/reused", "ddd")]
+    opened = [pr(5, "feat/reused", "ddd", merged=False)]
+    refs = {1: "aaa", 2: "bbb", 4: "ddd"}
+    branches = {"feat/a": "aaa", "feat/moved": "zzz", "feat/open": "ccc", "feat/reused": "ddd"}
 
     def transport(method, url, headers, body=None):
         parts = urllib.parse.urlsplit(url)
         if parts.path.endswith("/pulls"):
-            page = urllib.parse.parse_qs(parts.query)["page"][0]
-            return 200, json.dumps(prs if page == "1" else []).encode()
+            query = urllib.parse.parse_qs(parts.query)
+            rows = opened if query["state"] == ["open"] else prs
+            return 200, json.dumps(rows if query["page"] == ["1"] else []).encode()
+        if "/git/refs/pull/" in parts.path:
+            number = int(parts.path.split("/")[-2])
+            ref = {"ref": f"refs/pull/{number}/head", "object": {"sha": refs[number]}}
+            return 200, json.dumps([ref]).encode()
         name = parts.path.split("/branches/")[1]
         seen.append((method, name))
         if method == "DELETE":
@@ -351,7 +360,7 @@ def test_the_janitor_deletes_only_merged_unmoved_branches():
     env = {"PATH": os.environ["PATH"], "TRAIN_FORGE": "forgejo", "FORGEJO_URL": api.url, "TRAIN_REPO": "o/r",
            "TRAIN_USER": "bot", "FORGEJO_TOKEN_FILE": str(w.tmp / "token"), "TRAIN_STATE_BACKEND": "file",
            "TRAIN_STATE_FILE": str(w.tmp / "state.json")}
-    for dry, left in (("1", 3), ("0", 2)):
+    for dry, left in (("1", 4), ("0", 3)):
         done = subprocess.run([BINARY, "janitor"], env={**env, "DRY_RUN": dry}, capture_output=True, text=True,
                               timeout=60)
         assert done.returncode == 0, done.stderr
