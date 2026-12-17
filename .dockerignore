@@ -1,4 +1,4 @@
-# The image copies ququ.py only; keep the build context small.
+# The image builds from Cargo.toml, Cargo.lock and src; keep the build context small.
 tests
 deploy
 compose.yaml
@@ -10,5 +10,4 @@ README.md
 LICENSE
 .forgejo
 kustomization.yaml
-__pycache__
-*.pyc
+target

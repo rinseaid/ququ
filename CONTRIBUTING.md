@@ -7,9 +7,10 @@ and every request ahead of it pass. Issues are welcome on their own.
 Before opening a pull request:
 
 - `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`,
-  `cargo test` and `python3 conformance.py` must pass;
+  and `cargo test` must pass (the GitLab suite takes about five minutes);
 - anything that changes landing or cleanup behaviour must also pass
-  `live_acceptance.py` against a scratch repository you own;
+  the live acceptance test (`cargo test --test live_acceptance -- --ignored`)
+  against a scratch repository you own;
 - no secrets, hostnames or deployment paths in code or docs: the repository is
   public and a sanitization grep is part of cutting a release.
 

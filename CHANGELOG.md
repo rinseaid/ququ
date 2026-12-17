@@ -2,7 +2,8 @@
 
 ## 0.2.0 (unreleased)
 
-- Rewritten in Rust. One service trains many repositories from a TOML file; the
+- Rewritten in Rust, tests included: `cargo test` runs the scenarios against fake forges with real git and
+  a killed process, and nothing needs Python. One service trains many repositories from a TOML file; the
   single-repository `TRAIN_*` form and the state format are unchanged.
 - Fixed: the Forgejo branch janitor could delete a branch that moved after its merge or that an open request used.
 - Early cars (`TRAIN_EARLY_CARS`), and cars behind a retriggered car are rebuilt.

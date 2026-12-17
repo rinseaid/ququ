@@ -53,7 +53,7 @@ pub fn encode(s: &str, keep_slash: bool) -> String {
     out
 }
 
-/// Seconds since the epoch. `QUQU_NOW` pins the clock for the conformance suite.
+/// Seconds since the epoch. `QUQU_NOW` pins the clock for the scenario suites.
 pub fn now() -> i64 {
     if let Some(fixed) = std::env::var("QUQU_NOW").ok().and_then(|v| v.parse().ok()) {
         return fixed;

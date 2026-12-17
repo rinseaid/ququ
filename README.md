@@ -219,7 +219,7 @@ repository) and `rbac.yaml`. The root `kustomization.yaml` adds your
 The state format and `TRAIN_*` variables are unchanged. For each train: stop the
 Python Deployment, list the repository in `ququ.toml` with the same state
 ConfigMap or file, then start the service. Do not run both on one train.
-Rolling back is the reverse.
+To roll back, run the 0.1.1 release against the same state.
 
 ## Releases
 
@@ -237,26 +237,28 @@ purpose.
 ## Testing
 
     cargo test
-    cargo build && python3 conformance.py
 
-`conformance.py` runs the scenarios in `test_ququ.py` and
-`test_ququ_forgejo.py` against the binary: fake forges over HTTP, real git, and
-the process killed to simulate crashes. `ququ.py` stays as the reference until
-the trains have moved over.
+Every scenario runs against the binary: fake GitLab and Forgejo servers over
+HTTP, real git, a fake Kubernetes API, and the process killed to simulate
+crashes. The GitLab suite takes about five minutes.
 
-`live_acceptance.py` runs the train against a real repository you own, both
-backends, and asserts outcomes end to end. Read it before running it: it opens
-requests, pushes to the target and deletes the train pod during the restart
-scenario.
+The live acceptance run uses a real repository you own and asserts outcomes end
+to end, on both backends. Read it before running it: it opens requests, pushes
+to the target and deletes the train pod during the restart scenario. It needs
+`kubectl` access to the train's namespace.
 
     TRAIN_FORGE=forgejo FORGEJO_URL=http://127.0.0.1:3104 \
     FORGEJO_TOKEN_FOR_ACCEPTANCE=<token> TRAIN_ACCEPTANCE_TIMEOUT=3600 \
-    python3 live_acceptance.py
+    cargo test --test live_acceptance -- --ignored --nocapture
+
+`TRAIN_ACCEPTANCE_SCENARIOS` picks scenarios (comma separated, default all but
+`restart`); `FORGEJO_FIXTURE_REPO` and, for GitLab, `GITLAB_URL`,
+`GITLAB_FIXTURE_PROJECT` and `GITLAB_FIXTURE_TRAIN_USER` name the fixture.
 
 ## Safety
 
 QuQu pushes to your target branch, rewrites source branches at landing and
-closes merge requests it drops. Run `live_acceptance.py` against a scratch
+closes merge requests it drops. Run the live acceptance test against a scratch
 repository first, keep the push restriction and the tested-commit hook in place
 where your forge supports them, and read the landing sequence in the module
 docs of `src/train.rs` before enabling it on a repository you care about.
