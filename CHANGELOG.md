@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.2.0 (unreleased)
+## 0.2.0
 
 - Rewritten in Rust, tests included: `cargo test` runs the scenarios against fake forges with real git and
   a killed process, and nothing needs Python. One service trains many repositories from a TOML file; the
