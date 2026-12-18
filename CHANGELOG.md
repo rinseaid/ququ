@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.2.2
+
+- Added an arrival and disembarking animation when a pull request lands on the target branch,
+  rotating railway sayings across all train states, Conventional Commit carriage icons (`feat`,
+  `fix`, `chore(deps)`, `docs`, `perf`, `refactor`, `test`, `ci`, `style`, `revert`, `security`,
+  `ops`/`infra`, `chore`), a clickable locomotive speech bubble, a 3-light header signal aspect,
+  `On time` / `Running late` timetable badges, and a red tail lamp on the last coupled car.
+
 ## 0.2.1
 
 - Restyled the Forgejo pull request status panel to match Forgejo's native card layout and theme
