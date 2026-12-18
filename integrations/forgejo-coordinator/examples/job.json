@@ -1,0 +1,44 @@
+{
+  "apiVersion": "batch/v1",
+  "kind": "Job",
+  "metadata": {"name": "ququ-pass", "namespace": "ququ", "annotations": {}},
+  "spec": {
+    "backoffLimit": 0,
+    "template": {
+      "spec": {
+        "restartPolicy": "Never",
+        "serviceAccountName": "ququ-controller",
+        "securityContext": {"runAsNonRoot": true, "runAsUser": 65534, "runAsGroup": 65534, "fsGroup": 65534},
+        "containers": [{
+          "name": "controller",
+          "image": "example.invalid/ququ:replace-me",
+          "args": ["once"],
+          "env": [
+            {"name": "TRAIN_ENABLED", "value": "true"},
+            {"name": "TRAIN_FORGE", "value": "forgejo"},
+            {"name": "TRAIN_REPO", "value": "owner/repo"},
+            {"name": "TRAIN_TARGET_BRANCH", "value": "main"},
+            {"name": "TRAIN_USER", "value": "ququ-bot"},
+            {"name": "TRAIN_STATE_NAMESPACE", "value": "ququ"},
+            {"name": "TRAIN_STATE_CONFIGMAP", "value": "ququ-state"},
+            {"name": "TRAIN_WORKDIR", "value": "/work/repo"},
+            {"name": "FORGEJO_URL", "value": "https://forge.example.invalid"},
+            {"name": "FORGEJO_TOKEN_FILE", "value": "/secrets/token"},
+            {"name": "TRAIN_FORGEJO_AUTODETECT_MANUAL_MERGE", "value": "true"}
+          ],
+          "securityContext": {"allowPrivilegeEscalation": false, "readOnlyRootFilesystem": true, "capabilities": {"drop": ["ALL"]}},
+          "volumeMounts": [
+            {"name": "token", "mountPath": "/secrets", "readOnly": true},
+            {"name": "work", "mountPath": "/work"},
+            {"name": "tmp", "mountPath": "/tmp"}
+          ]
+        }],
+        "volumes": [
+          {"name": "token", "secret": {"secretName": "ququ-token"}},
+          {"name": "work", "emptyDir": {}},
+          {"name": "tmp", "emptyDir": {}}
+        ]
+      }
+    }
+  }
+}

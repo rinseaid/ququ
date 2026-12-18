@@ -1,0 +1,16 @@
+[package]
+name = "uiququ"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+uiququ-model = { path = "model" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+axum = { version = "0.8", features = ["ws"] }
+futures-util = "0.3"
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "stream", "json"] }
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "net", "fs", "time"] }
+
+[dev-dependencies]
+tokio-tungstenite = '0.28'
