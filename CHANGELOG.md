@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.2.1
+
+- Restyled the Forgejo pull request status panel to match Forgejo's native card layout and theme
+  variables, mounted it above the PR timeline, and added a visual train consist bar, railway status
+  copy, and pure-CSS animations (respecting `prefers-reduced-motion`).
+
 ## 0.2.0
 
 - Rewritten in Rust, tests included: `cargo test` runs the scenarios against fake forges with real git and
