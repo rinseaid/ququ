@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.2.3
+
+- Fixed a deadlock when a pull request's source branch is deleted while the request remains open
+  (such as `refs/pull/<id>/head` on Forgejo or a 404 branch lookup): QuQu now stops the request
+  cleanly before building a car, during reconciliation, and during landing instead of misreporting
+  it as pushed during landing.
+- Capped consecutive `landing-aborted` failures at 5, ejecting the stuck carriage into a siding
+  with a stop notice so the remaining train can rebuild and land.
+
 ## 0.2.2
 
 - Added an arrival and disembarking animation when a pull request lands on the target branch,

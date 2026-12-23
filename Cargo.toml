@@ -1,6 +1,6 @@
 [package]
 name = "ququ"
-version = "0.2.2"
+version = "0.2.3"
 edition = "2021"
 license = "Apache-2.0"
 description = "Speculative merge trains for GitLab and Forgejo, one service for many repositories"

@@ -566,3 +566,85 @@ fn test_a_retriggered_car_rebuilds_the_cars_behind_it() {
     settle(&mut w);
     assert_merged(&w, &[a, b]);
 }
+
+#[test]
+fn test_a_deleted_source_branch_stops_before_building_a_car() {
+    let mut w = world();
+    let a = w.forge().open_pr("a", &[("a.txt", "a")]);
+    let b = w.forge().open_pr("b", &[("b.txt", "b")]);
+    w.forge().finish();
+    // Forgejo reports refs/pull/<n>/head when the source branch was deleted while the PR stayed open.
+    w.server.git(&["update-ref", "-d", "refs/heads/a"]);
+    w.forge().prs.get_mut(&a).unwrap().head = pull_ref(a);
+    settle(&mut w);
+    assert_outcome(&w, a, "stopped");
+    assert_eq!(assignees(&w, a), vec![AUTHOR_ID]);
+    let notes = w.forge().kickbacks(a);
+    assert!(notes.len() == 1 && notes[0].contains("source branch was deleted"), "{notes:?}");
+    assert!(!saw(&w, "landing-aborted"), "{:?}", w.events);
+    assert_merged(&w, &[b]);
+}
+
+#[test]
+fn test_a_source_branch_deleted_during_landing_ejects_the_pr_without_deadlock() {
+    let mut w = world();
+    let a = w.forge().open_pr("a", &[("a.txt", "a")]);
+    let b = w.forge().open_pr("b", &[("b.txt", "b")]);
+    w.server.commit_files("main", &[("m.txt", Some("m"))], Some("main"), None);
+    w.forge().finish();
+    w.tick(); // cars built
+    w.forge().finish();
+
+    // Delete a's source branch behind the train's back right before landing starts.
+    w.server.git(&["update-ref", "-d", "refs/heads/a"]);
+    settle(&mut w);
+    assert_outcome(&w, a, "stopped");
+    assert_eq!(assignees(&w, a), vec![AUTHOR_ID]);
+    let notes = w.forge().kickbacks(a);
+    assert!(notes.len() == 1 && notes[0].contains("source branch `a` does not exist"), "{notes:?}");
+    assert!(!saw(&w, "landing-aborted"), "{:?}", w.events);
+    assert_merged(&w, &[b]);
+}
+
+#[test]
+fn test_repeated_landing_aborts_eject_the_stuck_car_and_unblock_the_train() {
+    let mut w = T(world_with(3, |c| c.sync_timeout = 60));
+    let a = w.forge().open_pr("a", &[("a.txt", "a")]);
+    let b = w.forge().open_pr("b", &[("b.txt", "b")]);
+    w.server.commit_files("main", &[("m.txt", Some("m"))], Some("main"), None);
+    w.forge().finish();
+    w.tick(); // cars built
+    w.forge().finish(); // both car pipelines pass
+    w.forge().lag = 10_000;
+    for _ in 0..40 {
+        let result = w.tick();
+        if result == "stopped" {
+            break;
+        }
+        let retry_at = w.state().unwrap()["retry_landing_at"].as_i64().unwrap_or(0);
+        if retry_at > w.clock {
+            w.clock = retry_at;
+        } else {
+            w.clock += 61;
+        }
+    }
+    assert_outcome(&w, a, "stopped");
+    assert_eq!(assignees(&w, a), vec![AUTHOR_ID]);
+    assert!(
+        w.events.iter().any(|e| e["event"] == "landing-aborted" && e["ejected"] == true && e["failures"] == 5),
+        "{:?}",
+        w.events
+    );
+    let notes = w.forge().kickbacks(a);
+    assert!(notes.len() == 1 && notes[0].contains("landing failed 5 times"), "{notes:?}");
+    {
+        let mut fj = w.forge();
+        fj.lag = 0;
+        for p in fj.pending.iter_mut() {
+            p.0 = 0;
+        }
+        fj.process();
+    }
+    settle(&mut w);
+    assert_merged(&w, &[b]);
+}

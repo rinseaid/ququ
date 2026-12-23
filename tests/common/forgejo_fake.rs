@@ -294,7 +294,7 @@ pub struct FakeForgejo {
     offset: usize,
     /// Pushes to a head branch are recorded this many processing rounds late.
     pub lag: i64,
-    pending: Vec<(i64, i64, String)>,
+    pub pending: Vec<(i64, i64, String)>,
     clock: i64,
     pub calls: Vec<Call>,
     pub writes: Vec<(String, String, Option<Value>)>,

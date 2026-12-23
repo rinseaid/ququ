@@ -11,6 +11,19 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 pub const CAR_PREFIX: &str = "merge-train";
 const HISTORY_LIMIT: usize = 200;
 const STOPPED_LIMIT: usize = 200;
+const MAX_LANDING_FAILURES: u32 = 5;
+
+fn missing_source_branch(branch: &str) -> bool {
+    branch.is_empty() || branch.starts_with("refs/pull/") || branch.starts_with("refs/merge-requests/")
+}
+
+fn missing_source_reason(branch: &str) -> String {
+    if missing_source_branch(branch) {
+        "its source branch was deleted".into()
+    } else {
+        format!("its source branch `{branch}` does not exist")
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Tick {
@@ -246,6 +259,11 @@ impl Controller {
                 self.discard(i, &format!("!{} was marked draft", car.iid), false)?;
                 return self.stop(&car.entry, &mr.sha, "it was marked draft", "");
             }
+            if missing_source_branch(&mr.source_branch) {
+                let reason = missing_source_reason(&mr.source_branch);
+                self.discard(i, &format!("!{}'s source branch is missing", car.iid), false)?;
+                return self.stop(&car.entry, &mr.sha, &reason, "");
+            }
         }
         Ok(())
     }
@@ -253,6 +271,9 @@ impl Controller {
     /// Drop cars[index..]. Their requests go back to the front of the queue in train order.
     fn discard(&mut self, index: usize, reason: &str, requeue_self: bool) -> Result<()> {
         let dropped: Vec<Car> = self.state.cars.drain(index..).collect();
+        if index == 0 {
+            (self.state.landing_failures, self.state.retry_landing_at) = (0, 0);
+        }
         let skip = usize::from(!requeue_self);
         let back: Vec<Entry> =
             dropped.iter().skip(skip).map(|c| Entry { blocked_on: None, ..c.entry.clone() }).collect();
@@ -488,6 +509,10 @@ impl Controller {
             self.stop_queued(q, &sha, "it is a draft")?;
             return Ok(Ready::No);
         }
+        if missing_source_branch(&mr.source_branch) {
+            self.stop_queued(q, &sha, &missing_source_reason(&mr.source_branch))?;
+            return Ok(Ready::No);
+        }
         if self.cfg.required_approvals > 0 && self.forge.approvals(iid)? < self.cfg.required_approvals {
             return Ok(Ready::No); // stays queued rather than entering the train
         }
@@ -543,6 +568,11 @@ impl Controller {
 
     fn add_car(&mut self, iid: u64, mr: &Mr, base: &str, target: &str, early: bool) -> Result<bool> {
         let head = mr.sha.as_str();
+        let Some(q) = self.queued(iid) else { return Ok(false) };
+        if missing_source_branch(&mr.source_branch) || self.forge.branch_head(&mr.source_branch)?.is_none() {
+            self.stop_queued(q, head, &missing_source_reason(&mr.source_branch))?;
+            return Ok(false);
+        }
         self.git.ensure()?;
         self.git.fetch(&[
             &format!("+refs/heads/{}:refs/train/target", self.cfg.target_branch),
@@ -557,7 +587,6 @@ impl Controller {
         if self.git.rev(base)?.is_none() {
             return Err(other(format!("car base {} is not fetchable", short(base))));
         }
-        let Some(q) = self.queued(iid) else { return Ok(false) };
         let branch = self.cfg.target_branch.clone();
         let Some(upstream) = self.git.merge_base(target, head)? else {
             self.stop_queued(q, head, &format!("it shares no history with {branch}"))?;
@@ -718,27 +747,36 @@ impl Controller {
         }
         let cars: Vec<Car> = self.state.cars[..n].to_vec();
         if landing.phase == Phase::Sources {
-            for car in &cars {
+            for (idx, car) in cars.iter().enumerate() {
                 let mr = self.forge.mr(car.iid)?;
                 if mr.state != "opened" || !mr.assignees.contains(&self.me) {
-                    return self.abort_landing(format!("!{} is no longer open and assigned", car.iid));
+                    return self.abort_landing(format!("!{} is no longer open and assigned", car.iid), Some(idx));
                 }
                 if mr.sha == car.head {
                     continue;
+                }
+                if missing_source_branch(&mr.source_branch) {
+                    let reason = missing_source_reason(&mr.source_branch);
+                    return self.eject_from_landing(idx, car, &mr.sha, &reason);
                 }
                 let source = self.forge.branch_head(&mr.source_branch)?;
                 if source.as_deref() == Some(&car.head) {
                     continue;
                 }
+                if source.is_none() {
+                    let reason = missing_source_reason(&mr.source_branch);
+                    return self.eject_from_landing(idx, car, &mr.sha, &reason);
+                }
                 if source.as_deref() != Some(&car.mr_head) {
-                    return self.abort_landing(format!("!{} was pushed to during landing", car.iid));
+                    return self.abort_landing(format!("!{} was pushed to during landing", car.iid), Some(idx));
                 }
                 self.git.ensure()?;
                 self.git.fetch(&[&format!("+refs/heads/{CAR_PREFIX}/*:refs/train/cars/*")])?;
                 let name = format!("refs/heads/{}", mr.source_branch);
                 let (ok, message) = self.git.push(&car.head, &name, &car.mr_head, self.forge.push_options())?;
                 if !ok {
-                    return self.abort_landing(format!("pushing !{}'s rebased head failed: {message}", car.iid));
+                    return self
+                        .abort_landing(format!("pushing !{}'s rebased head failed: {message}", car.iid), Some(idx));
                 }
             }
             self.phase(Phase::Sync)?;
@@ -748,14 +786,19 @@ impl Controller {
             // The forge marks a request merged only if the target push contains the head it has
             // recorded for it, so the target is pushed only once every request shows its rebased head.
             let mut lagging = vec![];
-            for car in &cars {
+            let mut first_lagging = None;
+            for (idx, car) in cars.iter().enumerate() {
                 if self.forge.mr(car.iid)?.sha != car.head {
+                    first_lagging.get_or_insert(idx);
                     lagging.push(format!("!{}", car.iid));
                 }
             }
             if !lagging.is_empty() {
                 if now() - landing.since > self.cfg.sync_timeout {
-                    return self.abort_landing(format!("{}{}", self.forge.target_unrecorded(), lagging.join(", ")));
+                    return self.abort_landing(
+                        format!("{}{}", self.forge.target_unrecorded(), lagging.join(", ")),
+                        first_lagging,
+                    );
                 }
                 return Ok(Tick::Landing);
             }
@@ -767,7 +810,8 @@ impl Controller {
             let mut current = self.forge.branch_head(&branch)?;
             if current.as_deref() == Some(&landing.old) {
                 if landing.main_pushes >= 3 {
-                    return self.abort_landing(format!("{} pushes of {branch} did not move it", landing.main_pushes));
+                    return self
+                        .abort_landing(format!("{} pushes of {branch} did not move it", landing.main_pushes), None);
                 }
                 if let Some(l) = &mut self.state.landing {
                     l.main_pushes += 1;
@@ -785,7 +829,7 @@ impl Controller {
             }
             if current.as_deref() != Some(&landing.new) {
                 let to = short(current.as_deref().unwrap_or("?"));
-                return self.abort_landing(format!("{branch} moved to {to} during landing"));
+                return self.abort_landing(format!("{branch} moved to {to} during landing"), None);
             }
             self.phase(Phase::Merged)?;
             landing = self.state.landing.clone().ok_or_else(|| other("no landing"))?;
@@ -819,12 +863,32 @@ impl Controller {
         Ok(Tick::Merged)
     }
 
+    /// Remove a permanently unlandable car during landing and keep any cars ahead of it intact.
+    fn eject_from_landing(&mut self, idx: usize, car: &Car, head: &str, reason: &str) -> Result<Tick> {
+        self.state.landing = None;
+        (self.state.landing_failures, self.state.retry_landing_at) = (0, 0);
+        self.discard(idx, &format!("!{} cannot land: {reason}", car.iid), false)?;
+        self.stop(&car.entry, head, reason, "")?;
+        Ok(Tick::Stopped)
+    }
+
     /// Give up this landing. Rewritten source branches are harmless: a request whose head is its
-    /// rebased commit still matches its car, and the next tick reconciles everything else.
-    fn abort_landing(&mut self, reason: String) -> Result<Tick> {
+    /// rebased commit still matches its car, and the next tick reconciles everything else. After
+    /// `MAX_LANDING_FAILURES` consecutive failures, eject the stuck car so the train cannot wedge.
+    fn abort_landing(&mut self, reason: String, car_index: Option<usize>) -> Result<Tick> {
         let seqs = self.state.landing.take().map(|l| l.seqs).unwrap_or_default();
         self.state.landing_failures += 1;
         let failures = self.state.landing_failures;
+        if failures >= MAX_LANDING_FAILURES && !self.state.cars.is_empty() {
+            let idx = car_index.filter(|&i| i < self.state.cars.len()).unwrap_or(0);
+            let car = self.state.cars[idx].clone();
+            let head = self.forge.mr(car.iid).map(|m| m.sha).unwrap_or_else(|_| car.mr_head.clone());
+            self.log("landing-aborted", json!({"reason": reason, "cars": seqs, "failures": failures, "ejected": true}));
+            (self.state.landing_failures, self.state.retry_landing_at) = (0, 0);
+            self.discard(idx, &format!("landing aborted {failures} times: {reason}"), false)?;
+            self.stop(&car.entry, &head, &format!("landing failed {failures} times: {reason}"), "")?;
+            return Ok(Tick::Stopped);
+        }
         self.state.retry_landing_at = now() + 1800.min(30 << failures.min(6));
         self.log("landing-aborted", json!({"reason": reason, "cars": seqs, "failures": failures}));
         self.commit()?;

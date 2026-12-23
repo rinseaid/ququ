@@ -105,6 +105,11 @@ pub fn narrate(event: &str, e: &Value) -> Option<String> {
         "target-push" => "The points were against us on main. Checking where it went.".into(),
         "merged" => format!("!{} has reached its destination. Thank you for travelling with QuQu.", mr()?),
         "landed-unmarked" => format!("!{} made it to main, but GitLab never punched its ticket.", mr()?),
+        "landing-aborted" if e["ejected"] == true => format!(
+            "Overshot the platform {} times ({}). Putting the stuck carriage in a siding so the rest of the train can roll on.",
+            f(e, "failures").unwrap_or_else(|| "?".into()),
+            f(e, "reason")?
+        ),
         "landing-aborted" => format!("Overshot the platform: {}. Backing up for another go (attempt {}).", f(e, "reason")?, f(e, "failures").unwrap_or_else(|| "?".into())),
         "car-open-failed" => format!("The points aren't set for car {} yet (HTTP {}). Waiting at the signal.", car()?, f(e, "status")?),
         "car-push-failed" => format!("Car {} couldn't leave the yard. Trying again next pass.", car()?),
@@ -147,5 +152,7 @@ mod tests {
         let say = |beat| narrate("tick", &json!({"result": "testing", "beat": beat, "cars": 1, "queue": 2})).unwrap();
         assert_ne!(say(0), say(1));
         assert!(say(0).contains("1 car on") && say(0).contains("2 waiting"));
+        let ejected = narrate("landing-aborted", &json!({"reason": "stuck", "failures": 5, "ejected": true})).unwrap();
+        assert!(ejected.contains("5 times") && ejected.contains("siding"), "{ejected}");
     }
 }
